@@ -1,5 +1,4 @@
-"""MetadataLocalization and the field/limit tables. Source: docs/interfaces/data-model.md,
-an earlier Swift implementation."""
+"""MetadataLocalization and the field/limit tables. """
 
 from __future__ import annotations
 
@@ -152,6 +151,7 @@ class LocalizationRecord:
     state: LocaleState
     source_basis: MetadataLocalization | None = None
     is_approved: bool = False
+    approved_fields: list[str] | None = None
     failure_message: str | None = None
     is_credential_error: bool = False
 

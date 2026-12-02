@@ -94,11 +94,10 @@ def test_local_stdio_inventory_and_missing_credential_status(tmp_path: Path) -> 
         )
         result = auth["result"]
         assert result["isError"] is False
-        assert result["structuredContent"] == {
-            "asc_configured": False,
-            "asc_valid": False,
-            "credential_source": None,
-        }
+        assert result["structuredContent"]["asc_configured"] is False
+        assert result["structuredContent"]["asc_valid"] is False
+        assert result["structuredContent"]["credential_source"] is None
+        assert result["structuredContent"]["reason"] == "missing_credentials"
     finally:
         process.terminate()
         try:

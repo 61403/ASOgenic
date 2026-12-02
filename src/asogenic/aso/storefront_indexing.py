@@ -1,4 +1,4 @@
-"""The US keyword multiplier. Port of an earlier Swift implementation.
+"""The US keyword multiplier.
 
 Only the US row ships — an unverified row would silently donate a locale's keyword field to a
 storefront that never reads it. Add a new row only after live confirmation, dated like

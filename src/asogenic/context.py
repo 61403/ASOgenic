@@ -25,6 +25,7 @@ from asogenic.services.keyword_pool_cache import KeywordPoolCacheService
 from asogenic.session import SessionStore, WorkspaceSession
 
 if TYPE_CHECKING:
+    from asogenic.services.snapshot_store import SnapshotStore
     from asogenic.tenancy.storage import TenantStore
 
 T = TypeVar("T")
@@ -39,6 +40,7 @@ class Runtime(Protocol):
     def resolve_tenant_id(self) -> str: ...
     def get_tenant_store(self) -> TenantStore: ...
     def build_session_store(self, tenant_id: str) -> SessionStore: ...
+    def snapshot_store(self, tenant_id: str) -> SnapshotStore: ...
     def load_credentials(self, tenant_id: str) -> Any: ...
     def missing_credentials_message(self, tenant_id: str) -> str: ...
     @property
@@ -87,6 +89,10 @@ def resolve_tenant_id() -> str:
     already rejects such a request before the tool body — this is defence in depth against that
     guarantee ever regressing."""
     return _runtime.resolve_tenant_id()
+
+
+def get_snapshot_store() -> SnapshotStore:
+    return _runtime.snapshot_store(resolve_tenant_id())
 
 
 def get_tenant_store() -> TenantStore:
@@ -229,6 +235,9 @@ def clear_tenant_state(tenant_id: str) -> None:
     _asc_clients.delete(tenant_id)
     _session_stores.delete(tenant_id)
     _pool_caches.delete(tenant_id)
+    evict = getattr(_runtime, "evict_ads_tokens", None)
+    if callable(evict):
+        evict([tenant_id])
 
 
 def clear_tenant_asc_client(tenant_id: str) -> None:

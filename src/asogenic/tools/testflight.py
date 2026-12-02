@@ -14,6 +14,30 @@ from typing import Any
 
 from asogenic import context
 from asogenic.errors import validation_error
+from asogenic.tools import analytics
+
+
+def list_beta_feedback(*, app_id: str, kind: str) -> dict[str, Any]:
+    """List feedback metadata and comments without returning signed assets or tester identities."""
+    resources = {"SCREENSHOT": "betaFeedbackScreenshotSubmissions", "CRASH": "betaFeedbackCrashSubmissions"}
+    if kind not in resources:
+        raise validation_error("kind must be SCREENSHOT or CRASH", field_name="kind")
+    resource = resources[kind]
+    client = context.get_asc_client()
+    resolved = analytics._app_id(client, app_id)
+    fields = "createdDate,comment,deviceModel,osVersion,locale,appPlatform,devicePlatform,buildBundleId"
+    rows = analytics._list(client, f"/v1/apps/{resolved}/{resource}", resource,
+                           params={f"fields[{resource}]": fields})
+    result = []
+    for row in rows:
+        attrs = analytics._attrs(row)
+        result.append({"id": row["id"], "created_date": attrs.get("createdDate"),
+                       "comment": attrs.get("comment"), "device_model": attrs.get("deviceModel"),
+                       "os_version": attrs.get("osVersion"), "locale": attrs.get("locale"),
+                       "app_platform": attrs.get("appPlatform"), "device_platform": attrs.get("devicePlatform"),
+                       "build_bundle_id": attrs.get("buildBundleId")})
+    return {"app_id": app_id, "kind": kind, "source": "app_store_connect", "submissions": result,
+            "note": "Comments can contain personal information. Screenshot assets and crash logs are not included."}
 
 
 def list_beta_groups(*, app_id: str) -> dict[str, Any]:

@@ -11,14 +11,15 @@ from __future__ import annotations
 import base64
 import hashlib
 import os
+import re
+import urllib.request
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, BinaryIO
-
-import httpx
+from urllib.parse import urlsplit
 
 from asogenic import context
-from asogenic.errors import asc_state_error, validation_error
+from asogenic.errors import ASOgenicError, asc_state_error, validation_error
 
 PNG_SIGNATURE = b"\x89PNG\r\n\x1a\n"
 
@@ -31,6 +32,7 @@ class BinarySource:
     _path: Path | None
     size: int
     checksum: str
+    _stream: BinaryIO | None = None
 
     @classmethod
     def from_inputs(
@@ -87,6 +89,9 @@ class BinarySource:
             raise ValueError("upload operation range is outside the source")
         if self._data is not None:
             return self._data[offset : offset + length]
+        if self._stream is not None:
+            self._stream.seek(offset)
+            return self._stream.read(length)
         with self._open() as stream:
             stream.seek(offset)
             return stream.read(length)
@@ -100,55 +105,102 @@ def png_has_alpha(source: BinarySource) -> bool | None:
     return header[25] in {4, 6}
 
 
+class _RangeStream:
+    """Read a bounded byte range without loading an entire Apple upload part into memory."""
+
+    def __init__(self, source: BinarySource, offset: int, length: int) -> None:
+        self._source = source
+        self._position = offset
+        self.remaining = length
+
+    def read(self, size: int = -1) -> bytes:
+        if self.remaining == 0:
+            return b""
+        length = min(self.remaining, 1024 * 1024, size if size >= 0 else 1024 * 1024)
+        if length == 0:
+            return b""
+        chunk = self._source.read_range(self._position, length)
+        if len(chunk) != length:
+            raise OSError("media source ended before an upload part was complete")
+        self._position += length
+        self.remaining -= length
+        return chunk
+
+
+def _open_upload(request: urllib.request.Request, timeout: float) -> Any:
+    class NoRedirect(urllib.request.HTTPRedirectHandler):
+        def redirect_request(self, req: Any, fp: Any, code: int, msg: str, headers: Any, newurl: str) -> None:
+            return None
+    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}), NoRedirect())
+    return opener.open(request, timeout=timeout)
+
+
+def _validate_upload_operations(source: BinarySource, operations: list[dict[str, Any]]) -> list[tuple[int, int, str, dict[str, str]]]:
+    if not isinstance(operations, list) or not operations or len(operations) > 1000:
+        raise asc_state_error("App Store Connect returned no usable upload operations", code="STATE_ERROR")
+    prepared: list[tuple[int, int, str, dict[str, str]]] = []
+    for operation in operations:
+        if not isinstance(operation, dict):
+            raise asc_state_error("App Store Connect returned a malformed media upload operation", code="STATE_ERROR")
+        offset, length, url = operation.get("offset"), operation.get("length"), operation.get("url")
+        method = operation.get("method", "PUT")
+        if (isinstance(offset, bool) or not isinstance(offset, int) or isinstance(length, bool) or not isinstance(length, int)
+            or offset < 0 or length <= 0 or offset + length > source.size or not isinstance(url, str)
+            or len(url) > 8192 or method != "PUT"):
+            raise asc_state_error("App Store Connect returned a malformed media upload operation", code="STATE_ERROR")
+        try:
+            parsed = urlsplit(url)
+            host, port = parsed.hostname, parsed.port
+        except ValueError:
+            raise asc_state_error("App Store Connect returned an unsafe upload URL", code="UNSAFE_UPLOAD_URL") from None
+        if (parsed.scheme != "https" or not host or not host.endswith((".apple.com", ".amazonaws.com"))
+            or port not in (None, 443) or parsed.username or parsed.password or parsed.fragment
+            or any(ord(char) < 32 or ord(char) == 127 for char in url)):
+            raise asc_state_error("App Store Connect returned an unsafe upload URL", code="UNSAFE_UPLOAD_URL")
+        raw_headers = operation.get("requestHeaders") or []
+        if not isinstance(raw_headers, list) or len(raw_headers) > 100:
+            raise asc_state_error("App Store Connect returned malformed upload headers", code="STATE_ERROR")
+        headers: dict[str, str] = {}
+        names: set[str] = set()
+        for header in raw_headers:
+            if not isinstance(header, dict) or not isinstance(header.get("name"), str) or not isinstance(header.get("value"), str):
+                raise asc_state_error("App Store Connect returned malformed upload headers", code="STATE_ERROR")
+            name, value = header["name"], header["value"]
+            lower = name.lower()
+            if (not re.fullmatch(r"[A-Za-z0-9!#$%&'*+.^_`|~-]{1,128}", name) or lower in names or
+                lower in {"host", "transfer-encoding", "proxy-authorization", "connection", "cookie"} or
+                len(value) > 8192 or "\r" in value or "\n" in value):
+                raise asc_state_error("App Store Connect returned unsafe upload headers", code="STATE_ERROR")
+            if lower == "content-length" and value != str(length):
+                raise asc_state_error("App Store Connect returned an invalid upload length", code="STATE_ERROR")
+            names.add(lower)
+            headers[name] = value
+        if "content-length" not in names:
+            headers["Content-Length"] = str(length)
+        prepared.append((offset, length, url, headers))
+    expected = 0
+    for offset, length, _url, _headers in sorted(prepared, key=lambda item: item[0]):
+        if offset != expected:
+            raise asc_state_error("Apple upload parts do not cover the source exactly once", code="STATE_ERROR")
+        expected += length
+    if expected != source.size:
+        raise asc_state_error("Apple upload parts do not cover the source exactly once", code="STATE_ERROR")
+    return prepared
+
+
 def upload_operations(source: BinarySource, operations: list[dict[str, Any]], *, timeout: float = 120.0) -> None:
-    """Upload all Apple-provided signed operations and fail with actionable state detail."""
-    if not operations:
-        raise asc_state_error(
-            "App Store Connect returned no upload operations; the asset was not uploaded",
-            code="STATE_ERROR",
-        )
-    with httpx.Client(timeout=timeout) as upload_http:
-        for operation in operations:
-            if not isinstance(operation, dict):
-                raise asc_state_error(
-                    "App Store Connect returned a malformed media upload operation",
-                    code="STATE_ERROR",
-                )
-            try:
-                offset = int(operation.get("offset", 0))
-                length = int(operation.get("length", source.size - offset))
-                url = operation["url"]
-                method = operation.get("method", "PUT")
-                headers = {
-                    str(header["name"]): str(header["value"])
-                    for header in operation.get("requestHeaders") or []
-                }
-                chunk = source.read_range(offset, length)
-            except (KeyError, TypeError, ValueError) as exc:
-                raise asc_state_error(
-                    "App Store Connect returned a malformed media upload operation",
-                    code="STATE_ERROR",
-                ) from exc
-            if not isinstance(url, str) or not url or not isinstance(method, str) or not method:
-                raise asc_state_error(
-                    "App Store Connect returned a malformed media upload operation",
-                    code="STATE_ERROR",
-                )
-            if len(chunk) != length:
-                raise asc_state_error(
-                    "media source ended before an Apple upload operation was complete",
-                    code="STATE_ERROR",
-                )
-            try:
-                response = upload_http.request(method, url, content=chunk, headers=headers)
-            except httpx.HTTPError as exc:
-                raise asc_state_error(
-                    "uploading media bytes failed before Apple accepted the request",
-                    code="STATE_ERROR",
-                ) from exc
-            if not response.is_success:
-                raise asc_state_error(
-                    f"uploading media bytes failed (HTTP {response.status_code})",
-                    code="STATE_ERROR",
-                    detail={"status_code": response.status_code},
-                )
+    """Stream validated Apple-provided parts without proxies, redirects, or URL-bearing errors."""
+    prepared = _validate_upload_operations(source, operations)
+    for offset, length, url, headers in prepared:
+        stream = _RangeStream(source, offset, length)
+        request = urllib.request.Request(url, data=stream, headers=headers, method="PUT")
+        try:
+            with _open_upload(request, timeout) as response:
+                if not isinstance(response.status, int) or not 200 <= response.status < 300:
+                    raise asc_state_error("uploading media bytes failed", code="STATE_ERROR")
+                if stream.remaining:
+                    raise asc_state_error("media upload ended before all bytes were sent", code="STATE_ERROR")
+        except ASOgenicError:
+            raise
+        except Exception:  # noqa: BLE001 - network exception text may contain signed URLs or headers
+            raise asc_state_error("uploading media bytes failed; the upload outcome may be unknown", code="STATE_ERROR") from None

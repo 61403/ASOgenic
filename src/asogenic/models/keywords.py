@@ -1,5 +1,4 @@
-"""Keyword research data model. Source: docs/interfaces/data-model.md #KeywordSource..CoverageReport,
-earlier keyword research models."""
+"""Keyword research data model. """
 
 from __future__ import annotations
 

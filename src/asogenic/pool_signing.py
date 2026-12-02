@@ -27,7 +27,7 @@ SIGNATURE_KEY = "_signature"
 SIGNATURE_VERSION_KEY = "_signature_version"
 CANONICAL_VERSION = "pool-json-v1"
 _POOL_FIELDS = frozenset({
-    "locale_id", "terms", "grounding", "keyword_style", "category_name", "top_apps",
+    "locale_id", "terms", "grounding", "keyword_style", "category_name", "top_apps", "research_provenance",
     "request_fingerprint", "seed_fingerprint", "cache_key_version",
     "server_build", "contract_version", "pool_signature_version",
 })

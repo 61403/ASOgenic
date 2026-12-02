@@ -9,6 +9,7 @@ from fastmcp import FastMCP
 from asogenic.logging_config import log_tool_call
 from asogenic.tools import auth_discovery, field_spec
 from asogenic.tools import publish as publish_tools
+from asogenic.tools import snapshots as snapshot_tools
 
 _READ_ONLY = {"readOnlyHint": True, "destructiveHint": False}
 
@@ -126,7 +127,8 @@ def register_metadata_catalog(server: FastMCP) -> None:
     )
     @log_tool_call("asogenic_approve_locale")
     def asogenic_approve_locale(
-        session_key: str, locale_id: str, content: dict[str, Any] | None = None
+        session_key: str, locale_id: str, content: dict[str, Any] | None = None,
+        patch: dict[str, str] | None = None,
     ) -> dict[str, Any]:
         """Mark a session's locale record approved, queuing it for asogenic_publish. `content`, if
         given, replaces the record's generated content first (the client's final AI-generated/edited
@@ -134,11 +136,111 @@ def register_metadata_catalog(server: FastMCP) -> None:
         content itself. `locale_id` is the locale code (e.g. `"en-US"`), not a UUID, even though
         asogenic_fetch_source's response also contains `localization_ids` for the same locale.
 
+        Alternatively `patch` merges non-empty named fields into the current record; it cannot be
+        combined with `content`. Publishing a patch requires explicit `fields` contained in that
+        patch; broader scopes are rejected for that locale.
+
         Returns `{"state": "approved"}` on success. Raises a typed error (not silently skipping) if
         the name is empty or any field is over its limit — check asogenic_validate_record first to
         avoid the round-trip. Re-approving an already-approved locale is a no-op — safe to call more
         than once."""
-        return publish_tools.approve_locale(session_key=session_key, locale_id=locale_id, content=content)
+        return publish_tools.approve_locale(session_key=session_key, locale_id=locale_id, content=content, patch=patch)
+
+    @server.tool(name="asogenic_capture_metadata_snapshot", annotations={"readOnlyHint": False, "destructiveHint": False})
+    @log_tool_call("asogenic_capture_metadata_snapshot")
+    def asogenic_capture_metadata_snapshot(
+        session_key: str, app_id: str, platform: str, locale_ids: list[str], fields: list[str],
+        confirm: bool, retention_days: int = 90,
+    ) -> dict[str, Any]:
+        """Save a fresh Apple baseline and approved targets for selected fields. Ask the user before
+        setting confirm=true. This only captures state: it does not publish, record an outcome, or
+        guarantee a future rollback. Hosted snapshots are encrypted and tenant-scoped; local snapshots
+        are private files. Retention is 1–365 days; explicitly purge expired files to remove them."""
+        return snapshot_tools.capture_metadata_snapshot(
+            session_key=session_key, app_id=app_id, platform=platform, locale_ids=locale_ids,
+            fields=fields, confirm=confirm, retention_days=retention_days,
+        )
+
+    @server.tool(name="asogenic_publish_metadata_snapshot", annotations={"readOnlyHint": False, "destructiveHint": True})
+    @log_tool_call("asogenic_publish_metadata_snapshot")
+    def asogenic_publish_metadata_snapshot(
+        snapshot_id: str, session_key: str, confirm: bool, retention_days: int = 90
+    ) -> dict[str, Any]:
+        """After explicit confirmation, compare the saved baseline and approved fields against
+        current state and publish only if they match. Saves a pending record before writing and an
+        outcome/read-back receipt afterward. Writes are not atomic with Apple; concurrent edits and
+        interrupted requests require manual inspection. Check all per-field results and read-back."""
+        return snapshot_tools.publish_metadata_snapshot(
+            snapshot_id=snapshot_id, session_key=session_key, confirm=confirm, retention_days=retention_days
+        )
+
+    @server.tool(name="asogenic_plan_metadata_rollback", annotations=_READ_ONLY)
+    @log_tool_call("asogenic_plan_metadata_rollback")
+    def asogenic_plan_metadata_rollback(receipt_id: str) -> dict[str, Any]:
+        """Preview restoration from a publish receipt against current Apple state. Only successful,
+        verified, unchanged fields can be restored. Empty subtitle, privacy URL, marketing URL, and promotional
+        text are restored with explicit null; other empty or missing fields remain blocked. No writes occur."""
+        return snapshot_tools.plan_metadata_rollback(receipt_id=receipt_id)
+
+    @server.tool(name="asogenic_rollback_metadata_snapshot", annotations={"readOnlyHint": False, "destructiveHint": True})
+    @log_tool_call("asogenic_rollback_metadata_snapshot")
+    def asogenic_rollback_metadata_snapshot(
+        receipt_id: str, selections: dict[str, list[str]], confirm: bool, retention_days: int = 90
+    ) -> dict[str, Any]:
+        """With explicit confirmation, restore selected eligible fields from a verified publish
+        receipt. Rechecks current Apple values, saves pending and outcome records, and reads back.
+        Apple offers no atomic compare-and-swap; concurrent edits and partial writes remain possible."""
+        return snapshot_tools.rollback_metadata_snapshot(
+            receipt_id=receipt_id, selections=selections, confirm=confirm, retention_days=retention_days
+        )
+
+    @server.tool(name="asogenic_get_metadata_snapshot", annotations=_READ_ONLY)
+    @log_tool_call("asogenic_get_metadata_snapshot")
+    def asogenic_get_metadata_snapshot(snapshot_id: str) -> dict[str, Any]:
+        """Read one unexpired snapshot belonging to the current tenant."""
+        return snapshot_tools.get_metadata_snapshot(snapshot_id=snapshot_id)
+
+    @server.tool(name="asogenic_list_metadata_snapshots", annotations=_READ_ONLY)
+    @log_tool_call("asogenic_list_metadata_snapshots")
+    def asogenic_list_metadata_snapshots() -> dict[str, Any]:
+        """List snapshot IDs and expiry dates for the current tenant."""
+        return snapshot_tools.list_metadata_snapshots()
+
+    @server.tool(name="asogenic_delete_metadata_snapshot", annotations={"readOnlyHint": False, "destructiveHint": True})
+    @log_tool_call("asogenic_delete_metadata_snapshot")
+    def asogenic_delete_metadata_snapshot(snapshot_id: str, confirm: bool) -> dict[str, Any]:
+        """Delete one snapshot after explicit user confirmation."""
+        return snapshot_tools.delete_metadata_snapshot(snapshot_id=snapshot_id, confirm=confirm)
+
+    @server.tool(name="asogenic_purge_expired_metadata_snapshots", annotations={"readOnlyHint": False, "destructiveHint": True})
+    @log_tool_call("asogenic_purge_expired_metadata_snapshots")
+    def asogenic_purge_expired_metadata_snapshots() -> dict[str, Any]:
+        """Permanently remove expired metadata snapshots belonging to the current tenant."""
+        return snapshot_tools.purge_expired_metadata_snapshots()
+
+    @server.tool(name="asogenic_plan_metadata_publish", annotations=_READ_ONLY)
+    @log_tool_call("asogenic_plan_metadata_publish")
+    def asogenic_plan_metadata_publish(
+        session_key: str, app_id: str, platform: str, locale_ids: list[str], fields: list[str]
+    ) -> dict[str, Any]:
+        """Preview exactly selected session fields against current App Store Connect values.
+        Reports changes, unchanged values, and mechanically blocked fields without altering the
+        session or Apple. Apple state can change after this preview; it is not a write reservation."""
+        return publish_tools.plan_publish(
+            session_key=session_key, app_id=app_id, platform=platform, locale_ids=locale_ids, fields=fields
+        )
+
+    @server.tool(name="asogenic_verify_published", annotations=_READ_ONLY)
+    @log_tool_call("asogenic_verify_published")
+    def asogenic_verify_published(
+        session_key: str, app_id: str, platform: str, locale_ids: list[str], fields: list[str]
+    ) -> dict[str, Any]:
+        """Compare approved locale values with a fresh App Store Connect read, without changing
+        the session. Inspect each matched, mismatch, skipped, or unverified field result.
+        A match reflects current Apple state; it does not prove that a particular write caused it."""
+        return publish_tools.verify_published(
+            session_key=session_key, app_id=app_id, platform=platform, locale_ids=locale_ids, fields=fields
+        )
 
     @server.tool(
         name="asogenic_publish",
@@ -146,7 +248,8 @@ def register_metadata_catalog(server: FastMCP) -> None:
     )
     @log_tool_call("asogenic_publish")
     def asogenic_publish(
-        session_key: str, app_id: str, platform: str, locale_ids: list[str], scope: str = "all"
+        session_key: str, app_id: str, platform: str, locale_ids: list[str], scope: str = "all",
+        fields: list[str] | None = None,
     ) -> dict[str, Any]:
         """POST/PATCH approved records (asogenic_approve_locale first) to ASC, per-field
         version-gated. Over-limit records are excluded before the request; a mixed batch still
@@ -166,11 +269,14 @@ def register_metadata_catalog(server: FastMCP) -> None:
         locale. `result` is one of `posted`, `patched`, `already_published`, `skipped`, or `failed`;
         check every entry, not just whether the call raised, since a partial failure returns
         normally with some entries `failed` and others `posted`/`patched`. `scope` (default `"all"`)
-        limits which fields get written in this call — see docs/interfaces for the valid values."""
+        limits which fields get written in this call — see docs/interfaces for the valid values.
+        Alternatively, `fields` selects exact field names, including URLs; it cannot be combined
+        with a non-default scope. Empty values are not cleared."""
         return publish_tools.publish(
             session_key=session_key,
             app_id=app_id,
             platform=platform,
             locale_ids=locale_ids,
             scope=scope,
+            fields=fields,
         )

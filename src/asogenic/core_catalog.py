@@ -10,14 +10,51 @@ from typing import Any
 
 from fastmcp import FastMCP
 
+from asogenic.aso.keyword_audit import audit_keywords
 from asogenic.logging_config import log_tool_call
 from asogenic.tools import aso as aso_tools
+from asogenic.tools import keyword_audit as audit_tools
+from asogenic.tools import keyword_evidence as evidence_tools
 
 _READ_ONLY = {"readOnlyHint": True, "destructiveHint": False}
 
 
 def register_aso_catalog(server: FastMCP) -> None:
     """Register the shared keyword research and deterministic ASO tools."""
+
+    @server.tool(name="asogenic_audit_keywords", annotations=_READ_ONLY)
+    @log_tool_call("asogenic_audit_keywords")
+    def asogenic_audit_keywords(
+        records: list[dict[str, str]], blocked_terms: list[str] | None = None
+    ) -> dict[str, Any]:
+        """Audit supplied locale metadata for byte usage, literal duplicates, name/subtitle
+        overlap, blocked terms and cross-locale repetition. Comparisons are advisory and do not
+        assert indexing or imply cross-locale repetition is harmful. Does not contact Apple."""
+        return audit_keywords(records, blocked_terms)
+
+    @server.tool(name="asogenic_audit_live_keywords", annotations=_READ_ONLY)
+    @log_tool_call("asogenic_audit_live_keywords")
+    def asogenic_audit_live_keywords(
+        app_id: str, platform: str, locale_ids: list[str] | None = None,
+        blocked_terms: list[str] | None = None,
+    ) -> dict[str, Any]:
+        """Read current App Store Connect metadata and run the same advisory keyword audit.
+        Omit locale_ids for all populated locales; missing requested locales are reported."""
+        return audit_tools.audit_live_keywords(
+            app_id=app_id, platform=platform, locale_ids=locale_ids, blocked_terms=blocked_terms
+        )
+
+    @server.tool(name="asogenic_prepare_keyword_evidence", annotations=_READ_ONLY)
+    @log_tool_call("asogenic_prepare_keyword_evidence")
+    def asogenic_prepare_keyword_evidence(
+        observations: list[dict[str, Any]], pool: dict[str, Any] | None = None
+    ) -> dict[str, Any]:
+        """Validate and group client-supplied research by market, preserving source, date, metric,
+        value, and original scale. Inputs are unverified and never alter ASOgenic scores or trigger
+        Apple Ads changes. Pass explicit source_type and market for each observation. Optionally
+        supply a signed research pool to show matching estimates separately for its exact market
+        and locale; scores and observations are never combined."""
+        return evidence_tools.prepare_keyword_evidence(observations=observations, pool=pool)
 
     @server.tool(name="asogenic_research_keywords", annotations=_READ_ONLY)
     @log_tool_call("asogenic_research_keywords")

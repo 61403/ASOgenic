@@ -1,5 +1,4 @@
-"""The public, unauthenticated iTunes Search/Lookup API. Port of
-an earlier Swift implementation.
+"""The public, unauthenticated iTunes Search/Lookup API.
 
 Used for harvesting how top-ranking apps phrase their listing titles, checking a candidate
 term's category fit, and finding where our own app currently ranks. Retries 429/403 up to

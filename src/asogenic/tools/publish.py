@@ -6,6 +6,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+from dataclasses import replace
 from typing import Any
 
 from asogenic import context
@@ -20,6 +21,7 @@ from asogenic.models.metadata import (
     PublishScope,
     measured_length,
 )
+from asogenic.session import session_key as make_session_key
 
 logger = get_logger(__name__)
 
@@ -62,12 +64,15 @@ def _record_from_dict(data: dict[str, Any]) -> MetadataLocalization:
 _ALL_CONTENT_ATTRS = sorted(set(_FIELD_ATTR.values()) | {"marketing_url", "support_url", "privacy_policy_url"})
 
 
-def _content_hash(content: MetadataLocalization, *, scope: PublishScope) -> str:
+def _content_hash(content: MetadataLocalization, *, scope: PublishScope, fields: set[str] | None = None) -> str:
     """Idempotency key for one locale's publish: identical field content plus scope must
     reproduce the same hash, so a retried asogenic_publish call for content already fully written
     can be recognized as a no-op instead of double-submitting to ASC."""
     payload = {attr: getattr(content, attr) for attr in _ALL_CONTENT_ATTRS}
     payload["__scope__"] = scope.value
+    if fields is not None:
+        payload = {attr: getattr(content, attr) for attr in sorted(fields)}
+        payload["__fields__"] = sorted(fields)
     canonical = json.dumps(payload, sort_keys=True, separators=(",", ":"))
     return hashlib.sha256(canonical.encode("utf-8")).hexdigest()
 
@@ -101,7 +106,7 @@ def diff_locale(*, generated: dict[str, Any], existing: dict[str, Any] | None) -
     return diff
 
 
-def approve_locale(*, session_key: str, locale_id: str, content: dict[str, Any] | None = None) -> dict[str, Any]:
+def approve_locale(*, session_key: str, locale_id: str, content: dict[str, Any] | None = None, patch: dict[str, str] | None = None) -> dict[str, Any]:
     """`content`, if given, replaces the record's generated_content before approving — this is how
     the client (which holds the AI-generated/edited text; the server never does) hands its final
     per-locale content back before the approval gate. Per docs/use-cases/04-review-and-validation.md
@@ -115,16 +120,28 @@ def approve_locale(*, session_key: str, locale_id: str, content: dict[str, Any] 
             f"no fetched/generated record for locale '{locale_id}' in session '{session_key}'",
             code="NOT_FOUND",
         )
+    if content is not None and patch is not None:
+        raise validation_error("content and patch cannot be combined", field_name="patch")
+    candidate = record.generated_content
     if content is not None:
-        record.generated_content = _record_from_dict(content)
-    if not record.generated_content.name:
+        candidate = _record_from_dict(content)
+    if patch is not None:
+        if not patch or set(patch) - set(_ALL_CONTENT_ATTRS) or any(not isinstance(v, str) or not v for v in patch.values()):
+            raise validation_error("patch requires supported fields with non-empty string values", field_name="patch")
+        candidate = replace(candidate, **patch)
+    if not candidate.name:
         raise asc_state_error(f"locale '{locale_id}' has an empty name — cannot approve", code="STATE_ERROR")
-    over_limit = record.generated_content.fields_over_limit
+    over_limit = candidate.fields_over_limit
     if over_limit:
         raise asc_state_error(
             f"locale '{locale_id}' has fields over their limit: {', '.join(f.value for f in over_limit)}",
             code="STATE_ERROR",
         )
+    record.generated_content = candidate
+    if patch is not None:
+        record.approved_fields = sorted(patch)
+    elif content is not None:
+        record.approved_fields = None
     session.approve(locale_id)
     context.SESSION_STORE.flush(session_key)
     return {"state": "approved"}
@@ -160,7 +177,7 @@ def _write_with_isolation(
 
 
 def _publish_one_locale(
-    client: Any, resolved: Any, record: Any, *, scope: PublishScope
+    client: Any, resolved: Any, record: Any, *, scope: PublishScope, fields: set[str] | None = None
 ) -> list[dict[str, Any]]:
     """Publish one approved LocalizationRecord's non-empty, in-scope, in-limit fields.
     Returns per-field results; does not mutate record.state (the caller decides published vs
@@ -169,12 +186,17 @@ def _publish_one_locale(
     limited_fields = scope.limited_fields
 
     results: list[dict[str, Any]] = []
+    if fields is not None:
+        for attr in sorted(fields):
+            if not getattr(content, attr):
+                results.append({"locale": record.id, "field": attr, "result": "skipped",
+                                "error": "empty values cannot be published"})
 
     # App-level fields (appInfoLocalizations): name, subtitle, privacy URL — always publishable.
     app_level_attrs = {MetadataField.NAME: "name", MetadataField.SUBTITLE: "subtitle"}
     app_level_payload = {}
     for field, attr in app_level_attrs.items():
-        if limited_fields is not None and field not in limited_fields:
+        if (fields is not None and attr not in fields) or (limited_fields is not None and field not in limited_fields):
             continue
         value = getattr(content, attr)
         if value:
@@ -184,7 +206,7 @@ def _publish_one_locale(
     # this used to be read (fetch_source, diff_locale) but never actually written anywhere,
     # which left asogenic_get_release_readiness's own "privacy_policy_url is not set" blocker
     # permanently unfixable through any tool this server offers.
-    if content.privacy_policy_url:
+    if content.privacy_policy_url and (fields is None or "privacy_policy_url" in fields):
         app_level_payload["privacy_policy_url"] = content.privacy_policy_url
 
     if app_level_payload:
@@ -217,9 +239,9 @@ def _publish_one_locale(
         for attr, error in failed.items():
             results.append({"locale": record.id, "field": attr, "result": "failed", "error": error})
 
-    # Version-level fields (appStoreVersionLocalizations): description/keywords/whats_new need
-    # an editable version; promotional_text/support_url/marketing_url only need a version to
-    # exist. support_url and marketing_url aren't MetadataFields (not AI-generated/translatable,
+    # Version-level fields (appStoreVersionLocalizations) require an editable version except
+    # promotional_text, which Apple allows changing independently. support_url and marketing_url
+    # aren't MetadataFields (not AI-generated/translatable,
     # like privacy_policy_url) but live on this same resource — confirmed live against a real
     # submission attempt that support_url specifically was readable but never actually written
     # by this function, the same bug class privacy_policy_url had on appInfoLocalizations.
@@ -228,7 +250,7 @@ def _publish_one_locale(
 
     version_payload = {}
     for field, attr in {**version_required, **promo_field}.items():
-        if limited_fields is not None and field not in limited_fields:
+        if (fields is not None and attr not in fields) or (limited_fields is not None and field not in limited_fields):
             continue
         value = getattr(content, attr)
         if not value:
@@ -241,11 +263,16 @@ def _publish_one_locale(
             continue
         version_payload[attr] = value
     for attr in ("support_url", "marketing_url"):
+        if fields is not None and attr not in fields:
+            continue
         value = getattr(content, attr)
         if not value:
             continue
         if resolved.version_id is None:
             results.append({"locale": record.id, "field": attr, "result": "skipped", "error": "no version exists"})
+            continue
+        if not resolved.is_editable:
+            results.append({"locale": record.id, "field": attr, "result": "skipped", "error": "version not editable"})
             continue
         version_payload[attr] = value
 
@@ -286,7 +313,7 @@ def _publish_one_locale(
     return results
 
 
-def publish(*, session_key: str, app_id: str, platform: str, locale_ids: list[str], scope: str = "all") -> dict[str, Any]:
+def publish(*, session_key: str, app_id: str, platform: str, locale_ids: list[str], scope: str = "all", fields: list[str] | None = None) -> dict[str, Any]:
     """POST/PATCH approved, non-empty, in-scope, in-limit fields for each named locale.
     Per docs/use-cases/05-publish.md: over-limit records are excluded before the request; a
     record is 'published' only once every non-empty field was actually written."""
@@ -297,12 +324,21 @@ def publish(*, session_key: str, app_id: str, platform: str, locale_ids: list[st
         raise validation_error(
             f"unknown publish scope '{scope}' (expected one of: {valid})", field_name="scope"
         ) from exc
+    selected_fields = None
+    if fields is not None:
+        if scope != "all":
+            raise validation_error("fields cannot be combined with a non-default scope", field_name="fields")
+        if not fields or len(fields) != len(set(fields)) or set(fields) - set(_ALL_CONTENT_ATTRS):
+            raise validation_error("fields must be a non-empty list of unique supported field names", field_name="fields")
+        selected_fields = set(fields)
     session = context.SESSION_STORE.get(session_key)
     if session is None:
         raise asc_state_error(f"no session '{session_key}'", code="NOT_FOUND")
 
     client = context.get_asc_client()
     resolved = client.resolve_app(app_id, platform=platform)
+    if session_key != make_session_key(bundle_id=app_id, platform=platform, version_id=resolved.version_id):
+        raise validation_error("session does not match the resolved app, platform and version", field_name="session_key")
 
     all_results: list[dict[str, Any]] = []
     for locale_id in locale_ids:
@@ -314,8 +350,17 @@ def publish(*, session_key: str, app_id: str, platform: str, locale_ids: list[st
             all_results.append({"locale": locale_id, "field": None, "result": "skipped", "error": "not approved"})
             continue
 
+        if record.approved_fields is not None and (
+            selected_fields is None or not selected_fields <= set(record.approved_fields)
+        ):
+            all_results.append({"locale": locale_id, "field": None, "result": "skipped",
+                                "error": "publish fields exceed the approved patch"})
+            continue
+
         over_limit = record.generated_content.fields_over_limit
         in_scope_over_limit = over_limit if publish_scope.limited_fields is None else over_limit & publish_scope.limited_fields
+        if selected_fields is not None:
+            in_scope_over_limit = {f for f in in_scope_over_limit if _FIELD_ATTR[f] in selected_fields}
         if in_scope_over_limit:
             all_results.append(
                 {
@@ -325,7 +370,7 @@ def publish(*, session_key: str, app_id: str, platform: str, locale_ids: list[st
             )
             continue
 
-        content_hash = _content_hash(record.generated_content, scope=publish_scope)
+        content_hash = _content_hash(record.generated_content, scope=publish_scope, fields=selected_fields)
         if session.already_published(locale_id, content_hash):
             logger.info("publish: idempotent no-op for locale=%s (identical content already published)", locale_id)
             all_results.append(
@@ -336,7 +381,7 @@ def publish(*, session_key: str, app_id: str, platform: str, locale_ids: list[st
             )
             continue
 
-        field_results = _publish_one_locale(client, resolved, record, scope=publish_scope)
+        field_results = _publish_one_locale(client, resolved, record, scope=publish_scope, fields=selected_fields)
         all_results.extend(field_results)
 
         is_fully_published = field_results and all(r["result"] in ("posted", "patched") for r in field_results)
@@ -346,3 +391,90 @@ def publish(*, session_key: str, app_id: str, platform: str, locale_ids: list[st
             context.SESSION_STORE.flush(session_key)
 
     return {"results": all_results}
+
+
+def verify_published(
+    *, session_key: str, app_id: str, platform: str, locale_ids: list[str], fields: list[str]
+) -> dict[str, Any]:
+    """Compare approved session values with a fresh ASC read without changing the session."""
+    if not fields or len(fields) != len(set(fields)) or set(fields) - set(_ALL_CONTENT_ATTRS):
+        raise validation_error("fields must be a non-empty list of unique supported field names", field_name="fields")
+    if not locale_ids or len(locale_ids) != len(set(locale_ids)):
+        raise validation_error("locale_ids must be non-empty and unique", field_name="locale_ids")
+    session = context.SESSION_STORE.get(session_key)
+    if session is None:
+        raise asc_state_error(f"no session '{session_key}'", code="NOT_FOUND")
+    client = context.get_asc_client()
+    resolved = client.resolve_app(app_id, platform=platform)
+    if session_key != make_session_key(bundle_id=app_id, platform=platform, version_id=resolved.version_id):
+        raise validation_error("session does not match the resolved app, platform and version", field_name="session_key")
+    actual_locales = client.fetch_all_localizations(resolved.app_info_id, resolved.version_id)
+    results = []
+    for locale in locale_ids:
+        record = session.get(locale)
+        if record is None or not record.is_approved:
+            results.append({"locale": locale, "field": None, "result": "skipped", "error": "no approved record"})
+            continue
+        actual = actual_locales.get(locale)
+        saved = actual.to_metadata() if actual is not None else None
+        for field in fields:
+            if record.approved_fields is not None and field not in record.approved_fields:
+                results.append({"locale": locale, "field": field, "result": "skipped",
+                                "error": "field is outside the approved patch"})
+                continue
+            expected = getattr(record.generated_content, field)
+            is_app_info = field in {"name", "subtitle", "privacy_policy_url"}
+            resource_id = (actual.app_info_localization_id if is_app_info else actual.version_localization_id) if actual is not None else None
+            if resource_id is None:
+                results.append({"locale": locale, "field": field, "expected": expected, "actual": None,
+                                "result": "unverified", "error": "Apple localization is missing"})
+                continue
+            actual_value = getattr(saved, field) if saved is not None else None
+            results.append({"locale": locale, "field": field, "expected": expected, "actual": actual_value,
+                            "result": "matched" if actual_value == expected else "mismatch"})
+    return {"results": results}
+
+
+def plan_publish(
+    *, session_key: str, app_id: str, platform: str, locale_ids: list[str], fields: list[str]
+) -> dict[str, Any]:
+    """Preview selected fields against current Apple state without changing the session."""
+    if not fields or len(fields) != len(set(fields)) or set(fields) - set(_ALL_CONTENT_ATTRS):
+        raise validation_error("fields must be a non-empty list of unique supported field names", field_name="fields")
+    if not locale_ids or len(locale_ids) != len(set(locale_ids)):
+        raise validation_error("locale_ids must be non-empty and unique", field_name="locale_ids")
+    session = context.SESSION_STORE.get(session_key)
+    if session is None:
+        raise asc_state_error(f"no session '{session_key}'", code="NOT_FOUND")
+    client = context.get_asc_client()
+    resolved = client.resolve_app(app_id, platform=platform)
+    if session_key != make_session_key(bundle_id=app_id, platform=platform, version_id=resolved.version_id):
+        raise validation_error("session does not match the resolved app, platform and version", field_name="session_key")
+    actual_locales = client.fetch_all_localizations(resolved.app_info_id, resolved.version_id)
+    field_types = {attr: field for field, attr in _FIELD_ATTR.items()}
+    results: list[dict[str, Any]] = []
+    for locale in locale_ids:
+        record = session.get(locale)
+        if record is None:
+            results.append({"locale": locale, "field": None, "result": "skipped", "reason": "not in session"})
+            continue
+        actual = actual_locales.get(locale)
+        saved = actual.to_metadata() if actual is not None else None
+        for field in fields:
+            proposed = getattr(record.generated_content, field)
+            before = getattr(saved, field) if saved is not None else None
+            reason = None
+            field_type = field_types.get(field)
+            if not proposed:
+                reason = "empty values cannot be published"
+            elif field_type is not None and measured_length(field_type, proposed) > FIELD_LIMITS[field_type].limit:
+                reason = "field exceeds its limit"
+            elif field in {"description", "keywords", "whats_new", "support_url", "marketing_url"} and not resolved.is_editable:
+                reason = "version not editable"
+            elif field in {"promotional_text", "support_url", "marketing_url"} and resolved.version_id is None:
+                reason = "no version exists"
+            results.append({"locale": locale, "field": field, "before": before, "after": proposed,
+                            "result": "blocked" if reason else "unchanged" if before == proposed else "change",
+                            "reason": reason, "approved": record.is_approved})
+    return {"results": results, "version_state": resolved.version_state,
+            "note": "Preview only; Apple state may change before publishing. New localizations may require additional fields."}

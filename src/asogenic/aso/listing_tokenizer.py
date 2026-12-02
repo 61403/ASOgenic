@@ -1,6 +1,5 @@
 """Comparison/tokenization layer shared by MetadataAssembler and the research service — they must
-tokenize identically, or a term the name already covers can slip into the keyword field. Port of
-an earlier Swift implementation."""
+tokenize identically, or a term the name already covers can slip into the keyword field. """
 
 from __future__ import annotations
 

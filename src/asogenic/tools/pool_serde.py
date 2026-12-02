@@ -75,11 +75,17 @@ def ranked_app_from_dict(data: dict[str, Any]) -> RankedApp:
 
 
 def pool_to_dict(pool: KeywordPool) -> dict[str, Any]:
-    # researched_at/pool_version/country_code are carried on the internal KeywordPool for cache
-    # TTL/versioning but never read by assemble_identity/assemble_keywords — omitted from the wire
-    # shape the client has to round-trip through assemble_locale/optimize_source_search.
+    # Preserve market and collection time in signed provenance. They are explanatory metadata,
+    # not inputs to assembly or an assertion that estimates are Apple Ads metrics.
     return {
         "locale_id": pool.locale_id,
+        "research_provenance": {
+            "market": pool.country_code or None,
+            "researched_at": pool.researched_at.isoformat(),
+            "popularity": {"source": "asogenic_estimate", "scale": "0-100",
+                           "method": "autocomplete position and prefix plus competitor frequency; brand estimates may use ratings",
+                           "note": "Not Apple Ads Search Popularity or a search-volume count."},
+        },
         "terms": [term_to_dict(t) for t in pool.terms],
         "grounding": pool.grounding.value,
         "keyword_style": pool.keyword_style.value,

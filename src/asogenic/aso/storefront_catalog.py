@@ -1,5 +1,4 @@
-"""Locale -> storefront research target. Port of
-an earlier Swift implementation, verbatim — every row (country, style,
+"""Locale -> storefront research target. Every row (country, style,
 grounding) is a probed, live-verified fact, not a guess. See data-model.md #StorefrontMapping.
 """
 

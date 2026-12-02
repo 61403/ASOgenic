@@ -43,6 +43,7 @@ def _record_to_dict(record: LocalizationRecord) -> dict[str, Any]:
         "state": record.state.value,
         "source_basis": _metadata_to_dict(record.source_basis),
         "is_approved": record.is_approved,
+        "approved_fields": record.approved_fields,
         "failure_message": record.failure_message,
         "is_credential_error": record.is_credential_error,
     }
@@ -60,6 +61,7 @@ def _record_from_dict(data: dict[str, Any]) -> LocalizationRecord:
         state=LocaleState(data["state"]),
         source_basis=_metadata_from_dict(data.get("source_basis")),
         is_approved=data.get("is_approved", False),
+        approved_fields=data.get("approved_fields"),
         failure_message=data.get("failure_message"),
         is_credential_error=data.get("is_credential_error", False),
     )

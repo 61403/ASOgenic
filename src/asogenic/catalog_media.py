@@ -11,7 +11,19 @@ from typing import Any
 from fastmcp import FastMCP
 
 from asogenic.logging_config import log_tool_call
-from asogenic.tools import media_specs, previews, product_pages, screenshots
+from asogenic.tools import (
+    image_validation,
+    media_specs,
+    previews,
+    product_pages,
+    screenshot_download,
+    screenshots,
+    visual_apply,
+    visual_batch,
+    visual_plan,
+    visual_upload_batch,
+    visual_verify,
+)
 
 _READ_ONLY = {"readOnlyHint": True, "destructiveHint": False}
 
@@ -198,13 +210,15 @@ def register_media_catalog(server: FastMCP) -> None:
         asset_base64: str | None = None,
         asset_path: str | None = None,
         reference_name: str | None = None,
+        expected_sha256: str | None = None,
     ) -> dict[str, Any]:
         """Reserve, stream, commit, and verify an Asset Library image or video.
 
         Provide exactly one of ``asset_base64`` or ``asset_path``. Local paths are useful for large
         videos in stdio/local deployments. Hosted callers cannot access their own filesystem: use
         Base64 only for media within the request limit, or run the local stdio server. A hosted
-        staged-upload session is not available yet.
+        staged-upload session is not available yet. Image uploads support expected_sha256 to
+        require exactly the previously inspected file.
         """
         return product_pages.upload_asset_library_asset(
             library_id=library_id,
@@ -214,6 +228,7 @@ def register_media_catalog(server: FastMCP) -> None:
             asset_base64=asset_base64,
             asset_path=asset_path,
             reference_name=reference_name,
+            expected_sha256=expected_sha256,
         )
 
     @server.tool(
@@ -457,6 +472,7 @@ def register_media_catalog(server: FastMCP) -> None:
         asset_path: str | None = None,
         reference_name: str | None = None,
         replace_placement_id: str | None = None,
+        expected_sha256: str | None = None,
     ) -> dict[str, Any]:
         """Upload an Asset Library image/video and place it on exactly one PPO treatment locale.
 
@@ -479,6 +495,38 @@ def register_media_catalog(server: FastMCP) -> None:
             asset_path=asset_path,
             reference_name=reference_name,
             replace_placement_id=replace_placement_id,
+            expected_sha256=expected_sha256,
+        )
+
+    @server.tool(name="asogenic_plan_visual_assets", annotations=_READ_ONLY)
+    @log_tool_call("asogenic_plan_visual_assets")
+    def asogenic_plan_visual_assets(manifest: dict[str, Any]) -> dict[str, Any]:
+        """Inspect image bytes and compare each target type/group with live Apple Asset Library
+        reference specifications. Includes hashes, dimensions and issues; requires human visual and
+        source review. Does not upload, assign, approve or verify placement. Local paths are stdio-only."""
+        return visual_plan.plan_visual_assets(manifest=manifest)
+
+    @server.tool(name="asogenic_verify_visual_assignments", annotations=_READ_ONLY)
+    @log_tool_call("asogenic_verify_visual_assignments")
+    def asogenic_verify_visual_assignments(manifest: dict[str, Any]) -> dict[str, Any]:
+        """Read Apple placements and image assets for each complete manifest group and compare
+        asset IDs, order, processing state, specifications and dimensions. App, parent and locale
+        are checked through Apple relationships when the necessary parent IDs are provided.
+        The original SHA-256 and visual quality cannot be independently verified by this call."""
+        return visual_verify.verify_visual_assignments(manifest=manifest)
+
+    @server.tool(name="asogenic_inspect_image", annotations=_READ_ONLY)
+    @log_tool_call("asogenic_inspect_image")
+    def asogenic_inspect_image(
+        file_name: str, image_base64: str | None = None, image_path: str | None = None,
+        expected_sha256: str | None = None,
+    ) -> dict[str, Any]:
+        """Decode a PNG or JPEG and return dimensions, format and SHA-256. Reject corrupt,
+        animated, transparent or mismatched files. This does not verify slot specifications,
+        source authenticity, visual quality, or Apple processing. Paths are local-only."""
+        return image_validation.inspect_image(
+            file_name=file_name, image_base64=image_base64, image_path=image_path,
+            expected_sha256=expected_sha256,
         )
 
     @server.tool(name="asogenic_list_screenshots", annotations=_READ_ONLY)
@@ -493,6 +541,88 @@ def register_media_catalog(server: FastMCP) -> None:
         screenshot — use asogenic_get_screenshot_status per id, or re-check
         asogenic_upload_screenshot's own `asset_delivery_state` at upload time."""
         return screenshots.list_screenshots(app_id=app_id, platform=platform, locale=locale)
+
+    @server.tool(name="asogenic_download_screenshot", annotations={"readOnlyHint": False, "destructiveHint": False})
+    @log_tool_call("asogenic_download_screenshot")
+    def asogenic_download_screenshot(app_id: str, platform: str, locale: str,
+                                     screenshot_id: str | None = None, asset_id: str | None = None,
+                                     output_path: str | None = None,
+                                     surface: dict[str, Any] | None = None) -> dict[str, Any]:
+        """Download Apple's processed PNG for one legacy screenshot ID or placed Asset Library
+        image ID, after checking app and locale membership. For a custom page pass surface with
+        localization_type, localization_id, custom_page_id and custom_page_version_id; for a
+        treatment pass localization_type, localization_id, experiment_id and treatment_id.
+        The rendered bytes may differ from the
+        original upload. Returns base64 up to 2 MiB or saves a new file up to 32 MiB in local stdio;
+        it never overwrites an existing file."""
+        return screenshot_download.download_screenshot(app_id=app_id, platform=platform, locale=locale,
+            screenshot_id=screenshot_id, asset_id=asset_id, output_path=output_path, surface=surface)
+
+    @server.tool(name="asogenic_prepare_visual_batch", annotations={"readOnlyHint": False, "destructiveHint": False})
+    @log_tool_call("asogenic_prepare_visual_batch")
+    def asogenic_prepare_visual_batch(app_id: str, platform: str, targets: list[dict[str, Any]],
+                                      confirm: bool, retention_days: int = 90) -> dict[str, Any]:
+        """Save a reviewable screenshot placement batch baseline without changing Apple. Each
+        target specifies localization_type, localization_id, locale, placement_group and ordered
+        asset_ids, plus custom-page or treatment parent IDs where needed. Confirms app and locale
+        ownership, library membership, asset readiness, and Apple's current specs and group limit.
+        Returns exact removals and additions; preparing does not approve or apply those changes."""
+        return visual_batch.prepare_visual_batch(app_id=app_id, platform=platform, targets=targets,
+                                                 confirm=confirm, retention_days=retention_days)
+
+    @server.tool(name="asogenic_apply_visual_batch", annotations={"readOnlyHint": False, "destructiveHint": True})
+    @log_tool_call("asogenic_apply_visual_batch")
+    def asogenic_apply_visual_batch(plan_id: str, confirm: bool) -> dict[str, Any]:
+        """Advance one step of a reviewed saved visual batch after explicit confirmation. The
+        plan may remove screenshot placements, create placements, and reorder entire groups while
+        preserving other media. Repeat until status is complete. A durable pending action prevents
+        blind retries when an Apple response is uncertain; read-back may reconcile it later."""
+        return visual_apply.advance_visual_batch(plan_id=plan_id, confirm=confirm)
+
+    @server.tool(name="asogenic_resolve_visual_batch_pending", annotations={"readOnlyHint": False, "destructiveHint": False})
+    @log_tool_call("asogenic_resolve_visual_batch_pending")
+    def asogenic_resolve_visual_batch_pending(plan_id: str, confirm: bool,
+                                              acknowledge_late_write: bool) -> dict[str, Any]:
+        """Reconcile a pending action when Apple shows its result, or explicitly authorize a
+        later retry after reviewing an unresolved request. If nothing changed, require a waiting
+        period and acknowledge_late_write=true: Apple may still apply the earlier
+        request after a retry. This call only updates the journal; it does not contact Apple to write."""
+        return visual_apply.resolve_visual_batch_pending(plan_id=plan_id, confirm=confirm,
+                                                         acknowledge_late_write=acknowledge_late_write)
+
+    @server.tool(name="asogenic_prepare_visual_upload_batch", annotations={"readOnlyHint": False, "destructiveHint": False})
+    @log_tool_call("asogenic_prepare_visual_upload_batch")
+    def asogenic_prepare_visual_upload_batch(app_id: str, platform: str, images: list[dict[str, Any]],
+                                             confirm: bool, retention_days: int = 90) -> dict[str, Any]:
+        """Save a reviewable upload plan for 1–20 screenshot images. Each entry has an id,
+        file_name, placement_group, and either image_base64 or a local image_path. Fully decode
+        and hash each image, compare it to Apple's current screenshot specs, and save only the
+        metadata and hash; the image bytes and path are not retained. This performs no Apple write."""
+        return visual_upload_batch.prepare_visual_upload_batch(app_id=app_id, platform=platform, images=images,
+                                                               confirm=confirm, retention_days=retention_days)
+
+    @server.tool(name="asogenic_advance_visual_upload_batch", annotations={"readOnlyHint": False, "destructiveHint": False})
+    @log_tool_call("asogenic_advance_visual_upload_batch")
+    def asogenic_advance_visual_upload_batch(plan_id: str, confirm: bool,
+                                             image_base64: str | None = None,
+                                             image_path: str | None = None) -> dict[str, Any]:
+        """Advance one reviewed upload plan stage: reserve, upload, commit, or verify processing.
+        Supply the matching source again for reservation and upload; its SHA-256 must match the plan.
+        Repeat until complete. Unknown outcomes remain pending without automatic duplicate writes;
+        Apple does not independently expose the original SHA-256."""
+        return visual_upload_batch.advance_visual_upload_batch(plan_id=plan_id, confirm=confirm,
+                                                               image_base64=image_base64, image_path=image_path)
+
+    @server.tool(name="asogenic_resolve_visual_upload_pending", annotations={"readOnlyHint": False, "destructiveHint": False})
+    @log_tool_call("asogenic_resolve_visual_upload_pending")
+    def asogenic_resolve_visual_upload_pending(plan_id: str, action: str, confirm: bool,
+                                              acknowledge_late_write: bool, asset_id: str | None = None) -> dict[str, Any]:
+        """After investigating an unresolved upload, record an explicit retry or attach an
+        identified awaiting-upload reservation. Requires a waiting period and acknowledgement
+        that Apple may still finish the earlier request. Matching filename and size cannot prove
+        reservation identity. This call only updates the journal; it makes no Apple write."""
+        return visual_upload_batch.resolve_visual_upload_pending(plan_id=plan_id, action=action, confirm=confirm,
+            acknowledge_late_write=acknowledge_late_write, asset_id=asset_id)
 
     @server.tool(name="asogenic_get_screenshot_status", annotations=_READ_ONLY)
     @log_tool_call("asogenic_get_screenshot_status")
@@ -522,11 +652,12 @@ def register_media_catalog(server: FastMCP) -> None:
         file_name: str,
         image_base64: str | None = None,
         image_path: str | None = None,
+        expected_sha256: str | None = None,
     ) -> dict[str, Any]:
         """Upload one screenshot from exactly one of ``image_base64`` or ``image_path``.
         ``image_path`` avoids putting large media into JSON in stdio/local deployments. Hosted
         callers must use Base64 within the request limit; a staged-upload session is not available.
-        `display_type` is passed through as Apple's current device-size id;
+        Provide expected_sha256 to require the exact inspected image. `display_type` is passed through as Apple's current device-size id;
         the server intentionally does not freeze the API's evolving enum in code.
 
         Returns `{screenshot_set_id, screenshot_id, display_type, asset_delivery_state, note?}`.
@@ -543,6 +674,7 @@ def register_media_catalog(server: FastMCP) -> None:
             file_name=file_name,
             image_base64=image_base64,
             image_path=image_path,
+            expected_sha256=expected_sha256,
         )
 
     @server.tool(

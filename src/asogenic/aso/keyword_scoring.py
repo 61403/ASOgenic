@@ -1,10 +1,8 @@
-"""Turns free ASO signals into 0-100 scores. Port of
-an earlier Swift implementation, verbatim — the weightings are load-bearing
+"""Turns free ASO signals into 0-100 scores. The weightings are load-bearing
 and must not drift.
 
-Swift's `.rounded()` is round-half-away-from-zero (not Python's round-half-to-even), and every
-value here lives in [0, 100], so `_round_half_up` replicates it via floor(x + 0.5). Swift's plain
-`Int(x)` (no `.rounded()`) truncates toward zero; for our non-negative domain that's `int(x)`.
+Use round-half-up rather than Python’s round-half-to-even. Values here are non-negative,
+so `_round_half_up` uses floor(x + 0.5), and integer truncation uses `int(x)`.
 """
 
 from __future__ import annotations

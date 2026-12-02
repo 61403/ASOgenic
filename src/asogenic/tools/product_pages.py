@@ -19,7 +19,8 @@ from typing import TYPE_CHECKING, Any
 
 from asogenic import context
 from asogenic.errors import ASOgenicError, asc_state_error, validation_error
-from asogenic.tools.media_io import BinarySource, png_has_alpha, upload_operations
+from asogenic.tools.image_validation import inspect_image, validated_image
+from asogenic.tools.media_io import BinarySource, upload_operations
 
 if TYPE_CHECKING:
     from asogenic.services.asc_client import ASCClient
@@ -215,7 +216,8 @@ def _require_localization_type(localization_type: str) -> str:
 
 def upload_asset_library_asset(*, library_id: str, kind: str, category: str, file_name: str,
                                asset_base64: str | None = None, asset_path: str | None = None,
-                               reference_name: str | None = None) -> dict[str, Any]:
+                               reference_name: str | None = None,
+                               expected_sha256: str | None = None) -> dict[str, Any]:
     resource = ASSET_KINDS.get(kind)
     if resource is None:
         raise validation_error("kind must be 'image' or 'video'", field_name="kind")
@@ -230,11 +232,20 @@ def upload_asset_library_asset(*, library_id: str, kind: str, category: str, fil
     source = BinarySource.from_inputs(
         base64_value=asset_base64, file_path=asset_path, field_name="asset"
     )
-    if kind == "image" and png_has_alpha(source) is True:
-        raise validation_error(
-            "App Store creative images cannot contain an alpha channel or transparency",
-            field_name="asset",
-        )
+    if kind == "image":
+        with validated_image(source, file_name=file_name, expected_sha256=expected_sha256) as (frozen, image):
+            return _upload_library_source(client=_client(), source=frozen, resource=resource, library_id=library_id,
+                                          category=category, file_name=file_name, reference_name=reference_name,
+                                          image=image)
+    if expected_sha256 is not None:
+        raise validation_error("expected_sha256 is supported for image uploads only", field_name="expected_sha256")
+    return _upload_library_source(client=_client(), source=source, resource=resource, library_id=library_id,
+                                  category=category, file_name=file_name, reference_name=reference_name, image=None)
+
+
+def _upload_library_source(*, client: ASCClient, source: BinarySource, resource: str, library_id: str,
+                           category: str, file_name: str, reference_name: str | None,
+                           image: dict[str, Any] | None) -> dict[str, Any]:
     attrs = {"fileName": file_name, "fileSize": source.size, "category": category}
     if reference_name:
         # Asset Library accepts the display name when reserving the upload.  The
@@ -242,7 +253,6 @@ def upload_asset_library_asset(*, library_id: str, kind: str, category: str, fil
         # appScreenshots, it does not accept sourceFileChecksum).
         attrs["referenceName"] = reference_name
     relationships = {"assetLibrary": {"data": {"type": "appAssetLibraries", "id": library_id}}}
-    client = _client()
     body = client.create_resource(resource, attributes=attrs, relationships=relationships)
     data = body.get("data", {})
     asset_id = _require_resource_id(data, resource="Asset Library asset")
@@ -257,6 +267,8 @@ def upload_asset_library_asset(*, library_id: str, kind: str, category: str, fil
             pass
         raise
     result: dict[str, Any] = {"asset": {}}
+    if image is not None:
+        result["image"] = image
     for attempt in range(5):
         asset_data = client.get_resource(f"/v1/{resource}/{asset_id}").get("data")
         if not isinstance(asset_data, dict):
@@ -487,6 +499,7 @@ def upload_ppo_treatment_asset(
     file_name: str, placement_type: str, placement_group: str,
     asset_base64: str | None = None, asset_path: str | None = None,
     reference_name: str | None = None, replace_placement_id: str | None = None,
+    expected_sha256: str | None = None,
 ) -> dict[str, Any]:
     """Upload one Asset Library asset and place it on exactly one PPO treatment locale.
 
@@ -504,6 +517,12 @@ def upload_ppo_treatment_asset(
     if replace_placement_id is not None and not replace_placement_id.strip():
         raise validation_error("replace_placement_id must not be empty", field_name="replace_placement_id")
 
+    if kind == "image":
+        inspected = inspect_image(file_name=file_name, image_base64=asset_base64, image_path=asset_path,
+                                  expected_sha256=expected_sha256)
+        expected_sha256 = inspected["sha256"]
+    elif expected_sha256 is not None:
+        raise validation_error("expected_sha256 is supported for image uploads only", field_name="expected_sha256")
     localization = _ensure_treatment_localization(treatment_id=treatment_id, locale=locale)
     localization_id = localization["id"]
     replacement_order: list[str] | None = None
@@ -550,9 +569,21 @@ def upload_ppo_treatment_asset(
     uploaded = upload_asset_library_asset(
         library_id=library_id, kind=kind, category=category, file_name=file_name,
         asset_base64=asset_base64, asset_path=asset_path, reference_name=reference_name,
+        expected_sha256=expected_sha256,
     )
     asset = uploaded.get("asset") or {}
     asset_id = _require_resource_id(asset, resource="Asset Library asset")
+    raw_attrs = asset.get("attributes")
+    attrs = raw_attrs if isinstance(raw_attrs, dict) else {}
+    raw_delivery = attrs.get("assetDeliveryState")
+    delivery = raw_delivery if isinstance(raw_delivery, dict) else {}
+    state = attrs.get("state") or delivery.get("state")
+    if state not in {"COMPLETE", "PREPARE_FOR_SUBMISSION", "READY_FOR_REVIEW", "WAITING_FOR_REVIEW",
+                     "IN_REVIEW", "ACCEPTED", "APPROVED"}:
+        raise asc_state_error(
+            "uploaded asset is not confirmed ready; the existing placement was not removed",
+            code="ASSET_NOT_READY", detail={"asset_id": asset_id, "asset_state": state, "upload": uploaded},
+        )
     if replace_placement_id is not None:
         try:
             delete_placement(placement_id=replace_placement_id)
@@ -628,6 +659,7 @@ def upload_ppo_treatment_asset(
         "locale": locale,
         "localization_id": localization_id,
         "asset": asset,
+        "image": uploaded.get("image"),
         "placement": placement_data,
         "replaced_placement_id": replace_placement_id,
     }

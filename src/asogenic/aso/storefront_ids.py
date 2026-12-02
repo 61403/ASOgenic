@@ -1,6 +1,6 @@
 """Apple's internal numeric storefront IDs, keyed by ISO 3166-1 alpha-2 country code.
 
-Port of an earlier Swift implementation — port verbatim, do not add
+Do not add
 unverified rows. Every entry was confirmed against the live autocomplete endpoint; a wrong ID is
 indistinguishable from "no results", so an unverified guess degrades research silently instead of
 failing loudly. Deliberately absent: BD (Bangladesh) — probed 2026-07-29, returned empty.

@@ -1,5 +1,5 @@
 """Insert/remove a single term in a keyword field under the same rules MetadataAssembler applies.
-Port of an earlier Swift implementation.
+
 
 Rejects with a reason rather than silently clamping — a `+` that does nothing is a bug report;
 one that explains "already in your title" teaches the model the field is one indexed pool.

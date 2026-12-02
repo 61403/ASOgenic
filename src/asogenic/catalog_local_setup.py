@@ -7,6 +7,7 @@ from typing import Any
 from fastmcp import FastMCP
 
 from asogenic.logging_config import log_tool_call
+from asogenic.release import info as release_info
 from asogenic.tools import auth_discovery
 
 _READ_ONLY = {"readOnlyHint": True, "destructiveHint": False}
@@ -24,7 +25,7 @@ def register_local_setup_catalog(server: FastMCP) -> None:
         App Store Connect credentials configured for this process.
         """
         return {
-            "server": {"name": "ASOgenic", "mode": "local stdio"},
+            "server": {"name": "ASOgenic", "mode": "local stdio", **release_info()},
             "capabilities": [
                 {
                     "id": "auth_and_discovery",
@@ -64,7 +65,7 @@ def register_local_setup_catalog(server: FastMCP) -> None:
     @server.tool(name="asogenic_auth_status", annotations=_READ_ONLY)
     @log_tool_call("asogenic_auth_status", quota_exempt=True)
     def asogenic_auth_status() -> dict[str, Any]:
-        """Check whether this process's local ASC_KEY_ID, ASC_ISSUER_ID, and ASC_P8_PATH work.
+        """Check whether local credentials can sign a JWT, without contacting Apple.
 
         Reports only local credential state; private-key material is never accepted or returned.
         """

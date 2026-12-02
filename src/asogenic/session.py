@@ -1,5 +1,4 @@
-"""In-memory session cache mirroring the Swift WorkspaceCacheService. Source:
-docs/interfaces/data-model.md #Cache / snapshot structures.
+"""In-memory session cache for localization workflows.
 
 Keyed by {bundle_id}-{platform}-{version_id}. Holds per-locale LocalizationRecords so a
 disconnected client can resume without re-fetching, and approvals can be tracked between
@@ -55,6 +54,9 @@ class WorkspaceSession:
 
     def already_published(self, locale_id: str, content_hash: str) -> bool:
         return self._published_content_hash.get(locale_id) == content_hash
+
+    def clear_published(self, locale_id: str) -> None:
+        self._published_content_hash.pop(locale_id, None)
 
     def mark_published(self, locale_id: str, content_hash: str) -> None:
         self._published_content_hash[locale_id] = content_hash

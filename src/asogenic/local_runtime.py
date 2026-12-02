@@ -123,6 +123,13 @@ class LocalRuntime:
         os.environ["ASOGENIC_POOL_SECRET"] = secret
         return secret
 
+    def snapshot_store(self, tenant_id: str) -> Any:
+        if tenant_id != LOCAL_TENANT_ID:
+            raise PermissionError("local runtime cannot access another tenant")
+        from asogenic.services.local_snapshots import LocalSnapshotStore
+
+        return LocalSnapshotStore(self.pool_signing_secret_path().parent)
+
     def resolve_tenant_id(self) -> str:
         return LOCAL_TENANT_ID
 

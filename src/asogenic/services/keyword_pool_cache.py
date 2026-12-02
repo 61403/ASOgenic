@@ -1,5 +1,4 @@
-"""Caches researched KeywordPools so a run doesn't re-pay for research already done. Port of
-an earlier Swift implementation, adapted to an in-memory store.
+"""Caches researched KeywordPools so a run doesn't re-pay for research already done.
 
 Research costs dozens of throttled requests and runs for minutes; a 14-day TTL is generous
 relative to how fast real search terms move. Keyed by (bundle_id, locale_id) — bundle ID rather
@@ -8,8 +7,7 @@ version.
 
 This is an in-memory-only first pass (this is a stdio MCP server, not a long-lived daemon, so
 process-lifetime caching already avoids the common case of re-researching within one session).
-A future enhancement could persist to disk (e.g. under XDG_CACHE_HOME) to survive restarts,
-mirroring the Swift service's Application Support JSON files.
+A future enhancement could persist to disk to survive restarts.
 """
 
 from __future__ import annotations
