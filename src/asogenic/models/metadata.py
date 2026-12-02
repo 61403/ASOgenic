@@ -1,5 +1,5 @@
 """MetadataLocalization and the field/limit tables. Source: docs/interfaces/data-model.md,
-reference/swift/Models/MetadataLocalization.swift."""
+an earlier Swift implementation."""
 
 from __future__ import annotations
 

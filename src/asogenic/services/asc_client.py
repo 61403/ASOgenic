@@ -411,7 +411,7 @@ class ASCClient:
         """An App resource carries no `platforms` attribute — platform lives on each of its
         appStoreVersions, so this joins the app's `relationships.appStoreVersions` against the
         `included` appStoreVersions (fetched via `include=appStoreVersions`), matching the Swift
-        client's `fetchApps` (reference/swift/Services/AppStoreConnectService.swift)."""
+        client's `fetchApps` (an earlier Swift implementation)."""
         version_refs = ((item.get("relationships") or {}).get("appStoreVersions") or {}).get("data") or []
         platforms: list[str] = []
         for ref in version_refs:
@@ -1070,7 +1070,7 @@ class ASCClient:
         listing rejects `sort` and `filter[preReleaseVersion.platform]` outright (confirmed live:
         `PARAMETER_ERROR.ILLEGAL` on both params, every time), matching the same constraint the
         Swift reference client already worked around for icon lookups
-        (reference/swift/Services/AppStoreConnectService.swift:fetchAppIconURL)."""
+        (an earlier Swift implementation)."""
         params: dict[str, Any] = {
             "filter[app]": app_id,
             "fields[builds]": "version,usesNonExemptEncryption,processingState,expired",

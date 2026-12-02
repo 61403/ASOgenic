@@ -1,5 +1,5 @@
 """Builds the final keyword field from a researched KeywordPool, deterministically. Port of
-reference/swift/Services/ASO/MetadataAssembler.swift — THE "must not drift" logic (README.md).
+an earlier Swift implementation — THE "must not drift" logic (README.md).
 
 The model never picks keywords. Research decides which terms are real; this decides which of
 them fit. Every inclusion and omission has a written reason (KeywordDropReason).

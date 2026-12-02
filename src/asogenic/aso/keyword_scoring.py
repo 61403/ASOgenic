@@ -1,5 +1,5 @@
 """Turns free ASO signals into 0-100 scores. Port of
-reference/swift/Services/ASO/KeywordScoring.swift, verbatim — the weightings are load-bearing
+an earlier Swift implementation, verbatim — the weightings are load-bearing
 and must not drift.
 
 Swift's `.rounded()` is round-half-away-from-zero (not Python's round-half-to-even), and every

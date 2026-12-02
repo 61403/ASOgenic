@@ -1,5 +1,5 @@
 """AIMD per-minute request throttle. Port of
-reference/swift/Services/ASO/RequestThrottler.swift.
+an earlier Swift implementation.
 
 Starts at a documented-safe rate and adapts: additive increase on sustained success,
 multiplicative decrease the instant the server signals 429/403 - same shape as TCP congestion

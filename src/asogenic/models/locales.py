@@ -1,4 +1,4 @@
-"""The 50 App Store Connect locales. Source: reference/appro-docs/app-store-connect.md
+"""The 50 App Store Connect locales. Source: earlier App Store Connect documentation
 §Supported Locales (Apple's March 2026 expansion). Treat as a default; the live list should be
 derived from what ASC returns for a given app."""
 

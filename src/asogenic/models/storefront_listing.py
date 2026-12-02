@@ -1,5 +1,5 @@
 """One app as returned by the public iTunes Search/Lookup API. Port of
-reference/swift/Services/ASO/StorefrontAppListing.swift."""
+an earlier Swift implementation."""
 
 from __future__ import annotations
 

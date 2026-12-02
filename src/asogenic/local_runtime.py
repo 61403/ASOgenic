@@ -75,10 +75,17 @@ class LocalRuntime:
 
         secret_path = self.pool_signing_secret_path()
         try:
-            secret_path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
-            secret_path.parent.chmod(0o700)
-
+            # Reading existing state should not require filesystem mutation.
             secret = self._read_pool_signing_secret(secret_path)
+            if secret:
+                try:
+                    if os.name != "nt" and secret_path.stat().st_mode & 0o077:
+                        logger.warning("local pool-signing secret has non-owner permissions; restrict it to mode 0600")
+                except OSError:
+                    logger.warning("could not inspect local pool-signing secret permissions")
+                os.environ["ASOGENIC_POOL_SECRET"] = secret
+                return secret
+            secret_path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
 
             if not secret:
                 generated = secrets.token_hex(32)
@@ -102,7 +109,6 @@ class LocalRuntime:
                     secret = generated
                     logger.info("created persistent local pool-signing secret")
 
-            secret_path.chmod(0o600)
         except OSError as error:
             # Pool signing still protects a running local session when a locked-down
             # filesystem prevents persistence. Preserve the previous behavior in

@@ -1,5 +1,5 @@
 """Caches researched KeywordPools so a run doesn't re-pay for research already done. Port of
-reference/swift/Services/KeywordPoolCacheService.swift, adapted to an in-memory store.
+an earlier Swift implementation, adapted to an in-memory store.
 
 Research costs dozens of throttled requests and runs for minutes; a 14-day TTL is generous
 relative to how fast real search terms move. Keyed by (bundle_id, locale_id) — bundle ID rather

@@ -1,6 +1,6 @@
 """Comparison/tokenization layer shared by MetadataAssembler and the research service — they must
 tokenize identically, or a term the name already covers can slip into the keyword field. Port of
-reference/swift/Services/ASO/ListingTokenizer.swift."""
+an earlier Swift implementation."""
 
 from __future__ import annotations
 

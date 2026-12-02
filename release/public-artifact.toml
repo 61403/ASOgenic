@@ -15,6 +15,7 @@ required = [
   "src/asogenic/errors.py",
   "src/asogenic/local_runtime.py",
   "src/asogenic/local_server.py",
+  "src/asogenic/local_setup.py",
   "src/asogenic/logging_config.py",
   "src/asogenic/models/__init__.py",
   "src/asogenic/release.py",
@@ -29,25 +30,26 @@ required = [
   "SUPPORT.md",
   "tests/test_asc_client_contract.py",
   "tests/test_local_stdio.py",
+  "tests/test_local_setup.py",
   "uv.lock",
 ]
 
 [manifest]
-status = "approved"
+status = "provisional"
 
 [build]
-status = "approved"
+status = "blocked"
 distribution = "asogenic"
-version = "1.5.3"
+version = "1.5.4"
 build_backend = "hatchling.build"
 
 [build.approvals]
 ownership = true
 license = true
-provenance = true
+provenance = false
 tree_history_secret_scan = true
-package_manifest_review = true
-local_boundary_review = true
+package_manifest_review = false
+local_boundary_review = false
 
 [build.evidence]
 release_owner = "61403"
@@ -133,6 +135,9 @@ source = "src/asogenic/local_runtime.py"
 
 [[files]]
 source = "src/asogenic/local_server.py"
+
+[[files]]
+source = "src/asogenic/local_setup.py"
 
 [[files]]
 source = "src/asogenic/logging_config.py"
@@ -309,6 +314,9 @@ source = "tests/test_asc_client_contract.py"
 
 [[files]]
 source = "tests/test_local_stdio.py"
+
+[[files]]
+source = "tests/test_local_setup.py"
 
 [[files]]
 source = "uv.lock"

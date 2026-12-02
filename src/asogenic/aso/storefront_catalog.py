@@ -1,5 +1,5 @@
 """Locale -> storefront research target. Port of
-reference/swift/Services/ASO/StorefrontCatalog.swift, verbatim — every row (country, style,
+an earlier Swift implementation, verbatim — every row (country, style,
 grounding) is a probed, live-verified fact, not a guess. See data-model.md #StorefrontMapping.
 """
 

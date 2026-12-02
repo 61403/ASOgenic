@@ -1,5 +1,5 @@
 """Turns guessed seed terms into a pool of terms verified to be searched in one App Store
-storefront. Port of reference/swift/Services/ASO/ASOResearchService.swift — the other "must not
+storefront. Port of an earlier Swift implementation — the other "must not
 drift" file (README.md).
 
 Every network call is bounded; every failure is swallowed per-seed/per-term. Research is
@@ -649,7 +649,7 @@ class ASOResearchService:
         if category_counts:
             max_count = max(category_counts.values())
             # Tie-break picks the lexicographically SMALLEST name — see
-            # reference/swift/Services/ASO/ASOResearchService.swift's categoryCounts.max{}
+            # an earlier Swift implementation's categoryCounts.max{}
             # comparator (`lhs.key > rhs.key` as the "increasing order" predicate on ties).
             tied = [name for name, count in category_counts.items() if count == max_count]
             category_name = min(tied)
