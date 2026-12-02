@@ -10,7 +10,8 @@ from __future__ import annotations
 import time
 from collections.abc import Callable
 from dataclasses import dataclass
-from typing import Any, ClassVar, Self, TypeVar
+from typing import Any, BinaryIO, ClassVar, Self, TypeVar
+from urllib.parse import urljoin, urlsplit
 
 import httpx
 
@@ -261,6 +262,44 @@ class ASCClient:
     def get_resource(self, path: str, *, params: dict[str, Any] | None = None) -> dict[str, Any]:
         return self._get(path, params=params)
 
+    def download_sales_report(self, params: dict[str, str], sink: BinaryIO, *, max_bytes: int) -> int:
+        """Stream a vendor-level gzip response from Apple's fixed sales report endpoint."""
+        self._throttler.wait_for_slot()
+        with self._http.stream("GET", "/v1/salesReports", params=params,
+                               headers={**self._headers(), "Accept-Encoding": "identity"},
+                               follow_redirects=False) as response:
+            if response.status_code in (429, 403):
+                self._throttler.report_throttled()
+            else:
+                self._throttler.report_success()
+            logger.info("asc_api GET /v1/salesReports -> %d", response.status_code)
+            if response.status_code == 401:
+                self._token_cache.invalidate()
+                raise asc_auth_error("ASC rejected the request as unauthorized (401)")
+            if response.status_code != 200:
+                # Keep error bodies bounded; Apple may report an unavailable report with 404.
+                raw = bytearray()
+                for chunk in response.iter_raw():
+                    raw.extend(chunk[:max(0, 65536 - len(raw))])
+                    if len(raw) >= 65536:
+                        break
+                import json
+                try:
+                    body = json.loads(raw)
+                except (ValueError, UnicodeDecodeError):
+                    body = None
+                raise asc_state_error(api_message(body, status_code=response.status_code, fallback=response.reason_phrase),
+                                      code=self._first_error_code(body) or f"HTTP_{response.status_code}",
+                                      detail={"status_code": response.status_code, "errors": self._error_details(body)})
+            size = 0
+            for chunk in response.iter_raw():
+                size += len(chunk)
+                if size > max_bytes:
+                    raise asc_state_error("sales report exceeds the download limit for this output mode",
+                                          code="REPORT_TOO_LARGE")
+                sink.write(chunk)
+            return size
+
     def create_resource(
         self,
         resource_type: str,
@@ -372,28 +411,41 @@ class ASCClient:
         self, path: str, *, params: dict[str, Any], included_out: list[dict[str, Any]] | None = None
     ) -> list[dict[str, Any]]:
         items: list[dict[str, Any]] = []
-        next_path: str | None = path
+        next_path: str = path
         next_params: dict[str, Any] | None = {**params, "limit": PAGE_LIMIT}
+        expected_path = urlsplit(urljoin(BASE_URL, path)).path
+        seen: set[str] = set()
         for _ in range(MAX_PAGES):
-            if next_path is None:
-                break
             body = self._get(next_path, params=next_params)
             data = body.get("data")
-            if isinstance(data, list):
-                items.extend(data)
+            if not isinstance(data, list) or any(not isinstance(item, dict) for item in data):
+                raise asc_state_error("Apple returned an invalid paginated response", code="MALFORMED_RESPONSE")
+            items.extend(data)
             if included_out is not None:
                 included = body.get("included")
                 if isinstance(included, list):
                     included_out.extend(included)
             links = body.get("links") or {}
-            next_url = links.get("next")
+            next_url = links.get("next") if isinstance(links, dict) else None
             if not next_url:
-                break
-            # `links.next` is a full URL already carrying query params; strip the base URL and
-            # stop passing our own params so we don't clobber the server-provided cursor.
-            next_path = next_url.removeprefix(BASE_URL)
+                return items
+            if not isinstance(next_url, str):
+                raise asc_state_error("Apple returned an invalid pagination link", code="MALFORMED_RESPONSE")
+            try:
+                parsed = urlsplit(urljoin(BASE_URL + expected_path, next_url))
+                port = parsed.port
+            except ValueError as exc:
+                raise asc_state_error("Apple returned an invalid pagination link", code="MALFORMED_RESPONSE") from exc
+            if (parsed.scheme != "https" or parsed.hostname != "api.appstoreconnect.apple.com" or
+                    port not in (None, 443) or parsed.username or parsed.password or parsed.fragment or
+                    parsed.path != expected_path):
+                raise asc_state_error("Apple returned an unsafe pagination link", code="MALFORMED_RESPONSE")
+            next_path = parsed.path + ("?" + parsed.query if parsed.query else "")
+            if next_path in seen:
+                raise asc_state_error("Apple returned a repeated pagination link", code="MALFORMED_RESPONSE")
+            seen.add(next_path)
             next_params = None
-        return items
+        raise asc_state_error("Apple pagination exceeded the safe page limit; results are incomplete", code="PAGINATION_LIMIT")
 
     @staticmethod
     def _platform_by_version_id(included: list[dict[str, Any]]) -> dict[str, str]:
@@ -410,8 +462,7 @@ class ASCClient:
     def _platforms_from_relationships(item: dict[str, Any], platform_by_version_id: dict[str, str]) -> list[str]:
         """An App resource carries no `platforms` attribute — platform lives on each of its
         appStoreVersions, so this joins the app's `relationships.appStoreVersions` against the
-        `included` appStoreVersions (fetched via `include=appStoreVersions`), matching the Swift
-        client's `fetchApps` (reference/swift/Services/AppStoreConnectService.swift)."""
+        `included` appStoreVersions (fetched via `include=appStoreVersions`)."""
         version_refs = ((item.get("relationships") or {}).get("appStoreVersions") or {}).get("data") or []
         platforms: list[str] = []
         for ref in version_refs:
@@ -496,7 +547,7 @@ class ASCClient:
         `appStoreVersions` has no `isEditable` API attribute — that was this method's original
         bug (always read a nonexistent field, so every version reported not-editable). Editability
         is derived from `appVersionState`/`appStoreState` against EDITABLE_VERSION_STATES, matching
-        resolve_app_info's pattern and the Swift reference's `fetchVersionId`."""
+        the same pattern as `resolve_app_info`."""
         items = self._get_all_pages(
             f"/v1/apps/{app_id}/appStoreVersions",
             params={"filter[platform]": platform, "fields[appStoreVersions]": "appStoreState,appVersionState"},
@@ -619,7 +670,7 @@ class ASCClient:
     def fetch_all_localizations(self, app_info_id: str, version_id: str | None) -> dict[str, ASCLocalizationData]:
         """Full field content per locale, merged from appInfoLocalizations (name/subtitle/privacy
         URL) and appStoreVersionLocalizations (description/keywords/promo/whats-new/marketing+
-        support URL). Port of the Swift `fetchAllLocalizations` call sequence."""
+        support URL). """
         result: dict[str, ASCLocalizationData] = {}
 
         for item in self._get_all_pages(f"/v1/appInfos/{app_info_id}/appInfoLocalizations", params={}):
@@ -1068,9 +1119,7 @@ class ASCClient:
         every other app-scoped method here). Deliberately queries the top-level `/v1/builds`
         collection with `filter[app]`, not `/v1/apps/{id}/builds` — that relationship-scoped
         listing rejects `sort` and `filter[preReleaseVersion.platform]` outright (confirmed live:
-        `PARAMETER_ERROR.ILLEGAL` on both params, every time), matching the same constraint the
-        Swift reference client already worked around for icon lookups
-        (reference/swift/Services/AppStoreConnectService.swift:fetchAppIconURL)."""
+        `PARAMETER_ERROR.ILLEGAL` on both params, every time), matching the constraint encountered when looking up icons."""
         params: dict[str, Any] = {
             "filter[app]": app_id,
             "fields[builds]": "version,usesNonExemptEncryption,processingState,expired",
@@ -1132,12 +1181,12 @@ class ASCClient:
     # -- screenshots ------------------------------------------------------------------
 
     def list_screenshot_sets(self, version_localization_id: str) -> list[ScreenshotSet]:
-        body = self._get(
+        items = self._get_all_pages(
             f"/v1/appStoreVersionLocalizations/{version_localization_id}/appScreenshotSets",
             params={"include": "appScreenshots"},
         )
         result = []
-        for item in body.get("data") or []:
+        for item in items:
             shot_refs = ((item.get("relationships") or {}).get("appScreenshots") or {}).get("data") or []
             result.append(
                 ScreenshotSet(

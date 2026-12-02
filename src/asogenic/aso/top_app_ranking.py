@@ -1,5 +1,4 @@
-"""Ranks the apps seen across every probed search. Port of
-reference/swift/Services/ASO/TopAppRanking.swift."""
+"""Ranks the apps seen across every probed search. """
 
 from __future__ import annotations
 

@@ -1,5 +1,4 @@
-"""One app as returned by the public iTunes Search/Lookup API. Port of
-reference/swift/Services/ASO/StorefrontAppListing.swift."""
+"""One app as returned by the public iTunes Search/Lookup API. """
 
 from __future__ import annotations
 

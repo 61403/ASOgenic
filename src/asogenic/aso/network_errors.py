@@ -1,5 +1,4 @@
-"""Network error taxonomy for the ASO research clients. Port of
-reference/swift/Services/ASO/ASONetworkError.swift.
+"""Network error taxonomy for the ASO research clients.
 
 Research swallows every one of these per-seed/per-term — a partial pool degrades the field, a
 thrown error never fails the run.

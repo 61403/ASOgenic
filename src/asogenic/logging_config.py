@@ -27,7 +27,7 @@ _TOOL_CALLS: dict[tuple[str, str], int] = {}
 _TOOL_DURATION_MS: dict[str, int] = {}
 _TOOL_DURATION_COUNT: dict[str, int] = {}
 
-_SECRET_KEY_MARKERS = ("pem", "secret", "token", "password", "authorization")
+_SECRET_KEY_MARKERS = ("pem", "secret", "token", "password", "authorization", "base64")
 _AUDIT_SAFE_KEYS = frozenset(
     {
         "app_id", "platform", "locale", "session_key", "subscription_id", "group_id",

@@ -1,5 +1,4 @@
-"""Keyword research data model. Source: docs/interfaces/data-model.md #KeywordSource..CoverageReport,
-reference/swift/Models/KeywordTerm.swift, KeywordPool.swift, RankedApp.swift."""
+"""Keyword research data model. """
 
 from __future__ import annotations
 

@@ -43,16 +43,34 @@ def auth_status() -> dict[str, Any]:
     `quota_usage` / `quota_limit` for the rolling 30-day window — this call is quota-exempt, so
     it stays visible."""
     tenant_id = context.resolve_tenant_id()
-    creds = _tenant_credentials()
+    if tenant_id == context.LOCAL_TENANT_ID:
+        missing = [name for name in ("ASC_KEY_ID", "ASC_ISSUER_ID") if not os.environ.get(name)]
+        if not (os.environ.get("ASC_P8_PEM") or os.environ.get("ASC_P8_PATH")):
+            missing.append("ASC_P8_PATH or ASC_P8_PEM")
+        if missing:
+            return {"asc_configured": False, "asc_valid": False, "credential_source": None,
+                    "reason": "missing_credentials", "missing": missing,
+                    "next_action": "Configure the missing variables in the local MCP process environment."}
+    try:
+        creds = _tenant_credentials()
+    except (OSError, UnicodeError):
+        if tenant_id != context.LOCAL_TENANT_ID:
+            raise
+        return {"asc_configured": False, "asc_valid": False, "credential_source": None,
+                "reason": "key_file_unreadable",
+                "next_action": "Check ASC_P8_PATH and the server process's read permissions."}
     if creds is not None:
         source = "env" if tenant_id == context.LOCAL_TENANT_ID else "vault"
         try:
             mint_jwt(creds)
             result: dict[str, Any] = {"asc_configured": True, "asc_valid": True, "credential_source": source}
             logger.info("auth_status: valid (source=%s key_id=%s)", source, creds.key_id)
-        except Exception:
+        except Exception:  # noqa: BLE001 - diagnostics must not expose signing errors or key material
             result = {"asc_configured": True, "asc_valid": False, "credential_source": source}
-            logger.warning("auth_status: %s credential invalid (key_id=%s)", source, creds.key_id, exc_info=True)
+            if tenant_id == context.LOCAL_TENANT_ID:
+                result["reason"] = "signing_failed"
+                result["next_action"] = "Check that the key is a valid App Store Connect P-256 private key."
+            logger.warning("auth_status: %s credential could not sign a JWT", source)
     else:
         logger.info("auth_status: no ASC credentials configured")
         result = {"asc_configured": False, "asc_valid": False, "credential_source": None}

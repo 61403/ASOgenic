@@ -10,6 +10,7 @@ from typing import Any
 
 from asogenic import context
 from asogenic.errors import validation_error
+from asogenic.tools import analytics
 
 
 def list_customer_reviews(*, app_id: str, territory: str | None = None) -> dict[str, Any]:
@@ -33,6 +34,29 @@ def list_customer_reviews(*, app_id: str, territory: str | None = None) -> dict[
             for r in reviews
         ]
     }
+
+
+def list_review_summaries(*, app_id: str, platform: str) -> dict[str, Any]:
+    """Return Apple's summaries, preserving their reported territory and locale."""
+    if platform not in {"IOS", "MAC_OS", "TV_OS", "VISION_OS"}:
+        raise validation_error("unsupported platform", field_name="platform")
+    client = context.get_asc_client()
+    resolved = analytics._app_id(client, app_id)
+    rows = analytics._list(client, f"/v1/apps/{resolved}/customerReviewSummarizations",
+                           "customerReviewSummarizations",
+                           params={"filter[platform]": platform, "include": "territory"})
+    summaries = []
+    for row in rows:
+        attributes = analytics._attrs(row)
+        relationships = row.get("relationships")
+        territory = relationships.get("territory") if isinstance(relationships, dict) else None
+        data = territory.get("data") if isinstance(territory, dict) else None
+        territory_id = data.get("id") if isinstance(data, dict) and data.get("type") == "territories" else None
+        summaries.append({"id": row["id"], "text": attributes.get("text"),
+                          "locale": attributes.get("locale"), "platform": attributes.get("platform"),
+                          "created_date": attributes.get("createdDate"), "territory": territory_id})
+    return {"app_id": app_id, "source": "apple_ai_generated_review_summaries", "platform": platform,
+            "summaries": summaries}
 
 
 def reply_to_review(*, review_id: str, response_body: str) -> dict[str, Any]:

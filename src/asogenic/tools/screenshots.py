@@ -17,7 +17,8 @@ from typing import Any
 
 from asogenic import context
 from asogenic.errors import ASOgenicError, asc_state_error, validation_error
-from asogenic.tools.media_io import BinarySource, png_has_alpha, upload_operations
+from asogenic.tools.image_validation import validated_image
+from asogenic.tools.media_io import BinarySource, upload_operations
 
 # How long/many times upload_screenshot polls assetDeliveryState after commit before giving up
 # and reporting whatever it last saw. Apple's own processing is genuinely async and can outlast
@@ -85,6 +86,7 @@ def upload_screenshot(
     file_name: str,
     image_base64: str | None = None,
     image_path: str | None = None,
+    expected_sha256: str | None = None,
 ) -> dict[str, Any]:
     """Reserve → PUT the raw bytes → commit in one call.
 
@@ -100,17 +102,17 @@ def upload_screenshot(
     source = BinarySource.from_inputs(
         base64_value=image_base64, file_path=image_path, field_name="image"
     )
-    suffix = f".{file_name.lower().rsplit('.', 1)[-1]}" if "." in file_name else ""
-    if suffix not in SUPPORTED_IMAGE_SUFFIXES:
-        raise validation_error(
-            f"screenshot file must use one of {sorted(SUPPORTED_IMAGE_SUFFIXES)}",
-            field_name="file_name",
-        )
-    if png_has_alpha(source) is True:
-        raise validation_error(
-            "screenshots cannot contain an alpha channel or transparency", field_name="image"
+    with validated_image(source, file_name=file_name, expected_sha256=expected_sha256) as (frozen, image):
+        return _upload_validated_screenshot(
+            app_id=app_id, platform=platform, locale=locale, display_type=display_type,
+            file_name=file_name, source=frozen, image=image,
         )
 
+
+def _upload_validated_screenshot(
+    *, app_id: str, platform: str, locale: str, display_type: str, file_name: str,
+    source: BinarySource, image: dict[str, Any],
+) -> dict[str, Any]:
     version_localization_id = _resolve_version_localization_id(
         app_id, platform, locale, require_editable=True
     )
@@ -150,7 +152,7 @@ def upload_screenshot(
 
     result = {
         "screenshot_set_id": screenshot_set_id, "screenshot_id": screenshot_id, "display_type": display_type,
-        "asset_delivery_state": delivery.get("state"),
+        "asset_delivery_state": delivery.get("state"), "image": image,
     }
     if delivery.get("state") == "FAILED":
         raise asc_state_error(

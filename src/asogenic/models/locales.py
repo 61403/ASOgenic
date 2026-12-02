@@ -1,5 +1,4 @@
-"""The 50 App Store Connect locales. Source: reference/appro-docs/app-store-connect.md
-§Supported Locales (Apple's March 2026 expansion). Treat as a default; the live list should be
+"""The 50 App Store Connect locales. Updated for Apple's March 2026 locale expansion. Treat as a default; the live list should be
 derived from what ASC returns for a given app."""
 
 from __future__ import annotations

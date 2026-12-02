@@ -1,5 +1,4 @@
-"""Apple's undocumented MZSearchHints autocomplete endpoint. Port of
-reference/swift/Services/ASO/AppleSearchHintsClient.swift.
+"""Apple's undocumented MZSearchHints autocomplete endpoint.
 
 Read-only, throttled, single attempt with no retry, never load-bearing — callers swallow every
 failure and degrade to a smaller/ungrounded pool. The response is an XML property list, not

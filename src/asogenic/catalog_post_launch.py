@@ -7,13 +7,295 @@ from typing import Any
 from fastmcp import FastMCP
 
 from asogenic.logging_config import log_tool_call
-from asogenic.tools import monetization, reviews, testflight
+from asogenic.tools import (
+    analytics,
+    app_events,
+    app_tags,
+    apple_ads,
+    monetization,
+    report_compare,
+    reviews,
+    sales_reports,
+    search_analysis,
+    testflight,
+)
 
 _READ_ONLY = {"readOnlyHint": True, "destructiveHint": False}
 
 
 def register_post_launch_catalog(server: FastMCP) -> None:
     """Register TestFlight, customer review, and monetization tools."""
+    @server.tool(name="asogenic_list_app_events", annotations=_READ_ONLY)
+    @log_tool_call("asogenic_list_app_events")
+    def asogenic_list_app_events(app_id: str) -> dict[str, Any]:
+        """List in-app events and their Apple metadata for the selected app."""
+        return app_events.list_events(app_id=app_id)
+
+    @server.tool(name="asogenic_list_app_event_localizations", annotations=_READ_ONLY)
+    @log_tool_call("asogenic_list_app_event_localizations")
+    def asogenic_list_app_event_localizations(app_id: str, event_id: str) -> dict[str, Any]:
+        """List localized event metadata after verifying the event belongs to the selected app."""
+        return app_events.list_localizations(app_id=app_id, event_id=event_id)
+
+    @server.tool(name="asogenic_create_app_event", annotations={"readOnlyHint": False, "destructiveHint": False})
+    @log_tool_call("asogenic_create_app_event")
+    def asogenic_create_app_event(app_id: str, attributes: dict[str, Any], confirm: bool) -> dict[str, Any]:
+        """Create an in-app event with explicit confirmation; this does not submit it for review.
+        attributes uses Apple's field names and requires referenceName. Inspect existing events
+        before retrying an uncertain creation."""
+        return app_events.create_event(app_id=app_id, attributes=attributes, confirm=confirm)
+
+    @server.tool(name="asogenic_update_draft_app_event", annotations={"readOnlyHint": False, "destructiveHint": False})
+    @log_tool_call("asogenic_update_draft_app_event")
+    def asogenic_update_draft_app_event(app_id: str, event_id: str, attributes: dict[str, Any],
+                                        expected_attributes: dict[str, Any], confirm: bool) -> dict[str, Any]:
+        """Update a selected app's draft after confirmation and fresh-state checks. Supply the
+        exact current values for every changed field in expected_attributes. Apple has no atomic
+        compare-and-swap, so concurrent changes can still race the write."""
+        return app_events.update_event(app_id=app_id, event_id=event_id, attributes=attributes,
+                                       expected_attributes=expected_attributes, confirm=confirm)
+
+    @server.tool(name="asogenic_set_draft_app_event_localization", annotations={"readOnlyHint": False, "destructiveHint": False})
+    @log_tool_call("asogenic_set_draft_app_event_localization")
+    def asogenic_set_draft_app_event_localization(app_id: str, event_id: str, locale: str,
+            attributes: dict[str, Any], expected_attributes: dict[str, Any] | None, confirm: bool) -> dict[str, Any]:
+        """Create or update localized name, shortDescription, and longDescription on a verified
+        draft event. Pass null expected_attributes only for a new locale, or the exact current
+        values for changed fields on an existing locale. Confirm the reviewed write explicitly."""
+        return app_events.set_localization(app_id=app_id, event_id=event_id, locale=locale,
+            attributes=attributes, expected_attributes=expected_attributes, confirm=confirm)
+
+    @server.tool(name="asogenic_list_beta_feedback", annotations=_READ_ONLY)
+    @log_tool_call("asogenic_list_beta_feedback")
+    def asogenic_list_beta_feedback(app_id: str, kind: str) -> dict[str, Any]:
+        """List SCREENSHOT or CRASH TestFlight submissions for an app with comments and device
+        metadata. Comments can contain personal information; tester identities, screenshot assets
+        and crash logs are not returned. Requires an appropriately authorized ASC key."""
+        return testflight.list_beta_feedback(app_id=app_id, kind=kind)
+
+    @server.tool(name="asogenic_list_app_tags", annotations=_READ_ONLY)
+    @log_tool_call("asogenic_list_app_tags")
+    def asogenic_list_app_tags(app_id: str) -> dict[str, Any]:
+        """List Apple-generated app tags and their visibility for the selected app. Apple's
+        per-tag territory relationships are deprecated; visibility is not a territory guarantee."""
+        return app_tags.list_app_tags(app_id=app_id)
+
+    @server.tool(name="asogenic_set_app_tag_visibility", annotations={"readOnlyHint": False, "destructiveHint": False})
+    @log_tool_call("asogenic_set_app_tag_visibility")
+    def asogenic_set_app_tag_visibility(app_id: str, tag_id: str, visible: bool,
+                                       expected_visible: bool, confirm: bool) -> dict[str, Any]:
+        """Change the visibility of one Apple-generated tag after explicit confirmation and
+        verifying its app and expected current visibility. This may affect discoverability. Apple
+        can reject changes and does not provide atomic compare-and-swap."""
+        return app_tags.set_tag_visibility(app_id=app_id, tag_id=tag_id, visible=visible,
+                                           expected_visible=expected_visible, confirm=confirm)
+
+    @server.tool(name="asogenic_list_review_summaries", annotations=_READ_ONLY)
+    @log_tool_call("asogenic_list_review_summaries")
+    def asogenic_list_review_summaries(app_id: str, platform: str) -> dict[str, Any]:
+        """Read Apple's AI-generated customer review summaries for an app and platform.
+        Territory is returned only when Apple supplies the relationship; an empty list does not
+        mean the app has no reviews. These summaries are Apple's, not individual ratings."""
+        return reviews.list_review_summaries(app_id=app_id, platform=platform)
+
+    @server.tool(name="asogenic_list_analytics_requests", annotations=_READ_ONLY)
+    @log_tool_call("asogenic_list_analytics_requests")
+    def asogenic_list_analytics_requests(app_id: str) -> dict[str, Any]:
+        """List analytics report requests for this bundle ID without creating a request. Apple's
+        reports are asynchronous and the first reports can take 1–2 days to appear."""
+        return analytics.list_requests(app_id=app_id)
+
+    @server.tool(name="asogenic_create_analytics_request", annotations={"readOnlyHint": False, "destructiveHint": False})
+    @log_tool_call("asogenic_create_analytics_request")
+    def asogenic_create_analytics_request(app_id: str, access_type: str, confirm: bool,
+                                         reuse_existing: bool = True) -> dict[str, Any]:
+        """Create an ONGOING or ONE_TIME_SNAPSHOT analytics report request only after explicit
+        user confirmation. Apple requires an Admin role; existing non-stopped requests are reused by
+        default. Set reuse_existing false to explicitly request another, subject to Apple's limits."""
+        return analytics.create_request(app_id=app_id, access_type=access_type, confirm=confirm,
+                                        reuse_existing=reuse_existing)
+
+    @server.tool(name="asogenic_list_analytics_reports", annotations=_READ_ONLY)
+    @log_tool_call("asogenic_list_analytics_reports")
+    def asogenic_list_analytics_reports(app_id: str, request_id: str, category: str | None = None) -> dict[str, Any]:
+        """List report types only after confirming the request belongs to the specified app."""
+        return analytics.list_reports(app_id=app_id, request_id=request_id, category=category)
+
+    @server.tool(name="asogenic_list_analytics_instances", annotations=_READ_ONLY)
+    @log_tool_call("asogenic_list_analytics_instances")
+    def asogenic_list_analytics_instances(
+        app_id: str, request_id: str, report_id: str, granularity: str | None = None,
+        processing_date: str | None = None,
+    ) -> dict[str, Any]:
+        """List a report's instances after verifying the app/request/report chain. Processing
+        date is not necessarily the measurement date of all records within the report."""
+        return analytics.list_instances(app_id=app_id, request_id=request_id, report_id=report_id,
+                                        granularity=granularity, processing_date=processing_date)
+
+    @server.tool(name="asogenic_list_analytics_segments", annotations=_READ_ONLY)
+    @log_tool_call("asogenic_list_analytics_segments")
+    def asogenic_list_analytics_segments(
+        app_id: str, request_id: str, report_id: str, instance_id: str
+    ) -> dict[str, Any]:
+        """List an instance's segment IDs, sizes and checksums after verifying ownership. Short-lived
+        signed download URLs are deliberately omitted; they must be fetched fresh for downloading."""
+        return analytics.list_segments(app_id=app_id, request_id=request_id, report_id=report_id,
+                                       instance_id=instance_id)
+
+    @server.tool(name="asogenic_download_analytics_segment", annotations={"readOnlyHint": False, "destructiveHint": False})
+    @log_tool_call("asogenic_download_analytics_segment")
+    def asogenic_download_analytics_segment(
+        app_id: str, request_id: str, report_id: str, instance_id: str, segment_id: str,
+        output_path: str | None = None,
+    ) -> dict[str, Any]:
+        """Download one app-scoped gzip segment after checking the full ownership chain. Fresh
+        Apple URLs are fetched internally; no signed URL or ASC token is sent to the caller.
+        Verify Apple's size and MD5 when present. Returns base64 up to 2 MiB, or saves a new file
+        up to 128 MiB at an explicit output_path in local stdio mode. Never overwrites a file."""
+        return analytics.download_segment(app_id=app_id, request_id=request_id, report_id=report_id,
+                                          instance_id=instance_id, segment_id=segment_id, output_path=output_path)
+
+    @server.tool(name="asogenic_download_sales_report", annotations={"readOnlyHint": False, "destructiveHint": False})
+    @log_tool_call("asogenic_download_sales_report")
+    def asogenic_download_sales_report(
+        vendor_number: str, report_type: str, report_subtype: str, frequency: str,
+        report_date: str | None = None, version: str | None = None, output_path: str | None = None,
+    ) -> dict[str, Any]:
+        """Download an Apple Sales and Trends gzip report for the vendor, potentially covering
+        multiple apps. Provide Apple's report type, subtype and frequency; Apple validates the
+        combinations and availability. Returns base64 up to 2 MiB or writes a new local file up to
+        128 MiB in stdio mode. The returned SHA-256 identifies the downloaded bytes."""
+        return sales_reports.download_sales_report(vendor_number=vendor_number, report_type=report_type,
+            report_subtype=report_subtype, frequency=frequency, report_date=report_date, version=version,
+            output_path=output_path)
+
+    @server.tool(name="asogenic_compare_reports", annotations=_READ_ONLY)
+    @log_tool_call("asogenic_compare_reports")
+    def asogenic_compare_reports(before_data_base64: str, after_data_base64: str, metric: str,
+                                 group_by: list[str], filters: dict[str, str], before_label: str,
+                                 after_label: str, source_label: str) -> dict[str, Any]:
+        """Compare two client-supplied gzip TSV reports by summing one explicitly selected additive
+        numeric column within exact groups. Include currency columns in groups or exact filters.
+        Labels and data are unverified; the caller must choose compatible periods and dimensions.
+        Each input is bounded to 2 MiB compressed and 32 MiB expanded. No currency conversion."""
+        return report_compare.compare_reports(before_data_base64=before_data_base64,
+            after_data_base64=after_data_base64, metric=metric, group_by=group_by, filters=filters,
+            before_label=before_label, after_label=after_label, source_label=source_label)
+
+    @server.tool(name="asogenic_apple_ads_popularity", annotations=_READ_ONLY)
+    @log_tool_call("asogenic_apple_ads_popularity")
+    def asogenic_apple_ads_popularity(ad_account_id: str, country: str, genre: str, start: str, end: str,
+                                     granularity: str = "WEEKLY_SUN_SAT", offset: int = 0,
+                                     page_size: int = 100) -> dict[str, Any]:
+        """Query official Apple Ads country-and-genre search term popularity, using a separately
+        configured separate Ads credentials. Relative scales are not ASOgenic estimates. Use
+        next_offset to continue. Hosted users connect Ads in the signed-in dashboard."""
+        return apple_ads.popularity(ad_account_id=ad_account_id, country=country, genre=genre, start=start,
+                                    end=end, granularity=granularity, offset=offset, page_size=page_size)
+
+    @server.tool(name="asogenic_apple_ads_impression_share", annotations=_READ_ONLY)
+    @log_tool_call("asogenic_apple_ads_impression_share")
+    def asogenic_apple_ads_impression_share(ad_account_id: str, adam_id: str, country: str, start: str,
+                                           end: str, report_type: str = "ALL_SLOTS", offset: int = 0,
+                                           page_size: int = 100) -> dict[str, Any]:
+        """Read app- and market-scoped paid impression share, not organic rank. Apple may suppress
+        low-volume terms; >90% is represented as a range. Ads credentials required; paginate with
+        next_offset. This never changes campaigns."""
+        return apple_ads.impression_share(ad_account_id=ad_account_id, adam_id=adam_id, country=country,
+                                         start=start, end=end, report_type=report_type, offset=offset,
+                                         page_size=page_size)
+
+    @server.tool(name="asogenic_apple_ads_keyword_suggestions", annotations=_READ_ONLY)
+    @log_tool_call("asogenic_apple_ads_keyword_suggestions")
+    def asogenic_apple_ads_keyword_suggestions(ad_account_id: str, adam_id: str, country: str,
+                                              terms: list[str], offset: int = 0,
+                                              page_size: int = 100) -> dict[str, Any]:
+        """Read app keyword suggestions for a market and optional seed terms using a separate
+        separate Apple Ads credential. Apple suggestion popularity is distinct from ASOgenic estimates;
+        use next_offset to continue. This never changes campaigns."""
+        return apple_ads.suggestions(ad_account_id=ad_account_id, adam_id=adam_id, country=country,
+                                     terms=terms, offset=offset, page_size=page_size)
+
+    @server.tool(name="asogenic_apple_ads_phrase_suggestions", annotations=_READ_ONLY)
+    @log_tool_call("asogenic_apple_ads_phrase_suggestions")
+    def asogenic_apple_ads_phrase_suggestions(ad_account_id: str, adam_id: str, offset: int = 0,
+                                             page_size: int = 100) -> dict[str, Any]:
+        """Read app-scoped Apple Ads phrase suggestions. Apple does not identify their storefront;
+        popularity is relative, and the query does not change campaigns."""
+        return apple_ads.phrase_suggestions(ad_account_id=ad_account_id, adam_id=adam_id,
+                                            offset=offset, page_size=page_size)
+
+    @server.tool(name="asogenic_apple_ads_app_eligibility", annotations=_READ_ONLY)
+    @log_tool_call("asogenic_apple_ads_app_eligibility")
+    def asogenic_apple_ads_app_eligibility(ad_account_id: str, adam_id: str, country: str,
+                                          offset: int = 0, page_size: int = 100) -> dict[str, Any]:
+        """Read app- and market-scoped Apple Ads placement eligibility, preserving each device and
+        placement row. Missing rows do not establish ineligibility. No campaigns are changed."""
+        return apple_ads.app_eligibility(ad_account_id=ad_account_id, adam_id=adam_id, country=country,
+                                         offset=offset, page_size=page_size)
+
+    @server.tool(name="asogenic_apple_ads_campaign_targeting", annotations=_READ_ONLY)
+    @log_tool_call("asogenic_apple_ads_campaign_targeting")
+    def asogenic_apple_ads_campaign_targeting(ad_account_id: str, campaign_id: str, kind: str,
+                                             offset: int = 0, page_size: int = 100) -> dict[str, Any]:
+        """Read KEYWORDS, CAMPAIGN_NEGATIVES or AD_GROUP_NEGATIVES for a campaign. Scope is the
+        supplied account and campaign; app and market are not inferred. This does not change targeting."""
+        return apple_ads.campaign_targeting(ad_account_id=ad_account_id, campaign_id=campaign_id,
+                                            kind=kind, offset=offset, page_size=page_size)
+
+    @server.tool(name="asogenic_apple_ads_target_cpa_suggestion", annotations=_READ_ONLY)
+    @log_tool_call("asogenic_apple_ads_target_cpa_suggestion")
+    def asogenic_apple_ads_target_cpa_suggestion(ad_account_id: str, adam_id: str, country: str) -> dict[str, Any]:
+        """Read Apple's market-scoped suggested target CPA for a new campaign. This is distinct
+        from recommendations for existing campaigns and does not change any campaign."""
+        return apple_ads.target_cpa_suggestion(ad_account_id=ad_account_id, adam_id=adam_id, country=country)
+
+    @server.tool(name="asogenic_apple_ads_recommendations", annotations=_READ_ONLY)
+    @log_tool_call("asogenic_apple_ads_recommendations")
+    def asogenic_apple_ads_recommendations(ad_account_id: str, adam_id: str, recommendation_type: str,
+                                          offset: int = 0, page_size: int = 100) -> dict[str, Any]:
+        """Read available DAILY_BUDGET or TARGET_CPA recommendations for the specified app and
+        ad account. Requires separate Apple Ads credentials. This does not apply or dismiss them."""
+        return apple_ads.recommendations(ad_account_id=ad_account_id, adam_id=adam_id,
+                                         recommendation_type=recommendation_type, offset=offset,
+                                         page_size=page_size)
+
+    @server.tool(name="asogenic_apple_ads_search_term_report", annotations=_READ_ONLY)
+    @log_tool_call("asogenic_apple_ads_search_term_report")
+    def asogenic_apple_ads_search_term_report(ad_account_id: str, campaign_id: str, start: str, end: str,
+                                             ad_group_id: str | None = None, group_by_country: bool = False,
+                                             offset: int = 0, page_size: int = 100) -> dict[str, Any]:
+        """Read paid search-term performance for an explicit campaign and optional ad group, up
+        to 90 days per request. Apple may suppress low-volume terms. Campaign-to-app ownership is
+        not inferred. The report uses the ad account's reporting timezone and makes no changes."""
+        return apple_ads.search_term_report(ad_account_id=ad_account_id, campaign_id=campaign_id, start=start,
+                                            end=end, ad_group_id=ad_group_id, group_by_country=group_by_country,
+                                            offset=offset, page_size=page_size)
+
+    @server.tool(name="asogenic_get_apple_ads_campaign", annotations=_READ_ONLY)
+    @log_tool_call("asogenic_get_apple_ads_campaign")
+    def asogenic_get_apple_ads_campaign(ad_account_id: str, campaign_id: str) -> dict[str, Any]:
+        """Read a campaign's Apple Ads account and promoted-object identity without changing it."""
+        return apple_ads.campaign(ad_account_id=ad_account_id, campaign_id=campaign_id)
+
+    @server.tool(name="asogenic_search_evidence_report", annotations=_READ_ONLY)
+    @log_tool_call("asogenic_search_evidence_report")
+    def asogenic_search_evidence_report(
+        app_id: str, platform: str, locale: str, ad_account_id: str, country: str, genre: str,
+        popularity_start: str, popularity_end: str, performance_start: str, performance_end: str,
+        seeds: list[str], campaign_ids: list[str] | None = None,
+    ) -> dict[str, Any]:
+        """Read an ASC localization and bounded Apple Ads popularity, suggestions, impression
+        share, recommendations and optional verified campaign search terms. Advisory findings are
+        evidence-gated review candidates and do not apply changes. Popularity dates must
+        cover one Sunday–Saturday week; performance is at most 30 days. Preserve source scales,
+        windows and partial/unavailable states. Matching listing text does not prove indexing.
+        This never changes Apple metadata or campaigns."""
+        return search_analysis.search_evidence_report(app_id=app_id, platform=platform, locale=locale,
+            ad_account_id=ad_account_id, country=country, genre=genre, popularity_start=popularity_start,
+            popularity_end=popularity_end, performance_start=performance_start, performance_end=performance_end,
+            seeds=seeds, campaign_ids=campaign_ids)
+
     # --- TestFlight: beta groups, testers, build notes, external beta review ----------------------
 
     @server.tool(name="asogenic_list_beta_groups", annotations=_READ_ONLY)

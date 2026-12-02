@@ -46,6 +46,20 @@ On Windows, activate with `.venv\\Scripts\\Activate.ps1`. The executable is
 then `.venv\\Scripts\\asogenic-local.exe` instead of
 `.venv/bin/asogenic-local`.
 
+## Guided client setup
+
+After installing, run `asogenic-setup` and choose Codex, Claude Code, Claude Desktop,
+Cursor, VS Code, Copilot, Gemini CLI, or Windsurf. You can also specify the client,
+for example `asogenic-setup claude-code`. The `generic` option prints a stdio entry for
+other clients. Setup imports your existing ASC environment file or prompts locally,
+stores settings in a private file, and registers the server without embedding credentials
+in the client's configuration. It leaves existing conflicting registrations unchanged.
+
+Restart the client or reload MCP, then use `asogenic_list_apps` to confirm Apple access.
+Run `asogenic-setup doctor` for local startup and JWT checks, or add `--live` for a
+read-only App Store Connect request. Client and credential setup must be performed where
+the MCP server executes, including remote workspaces and containers.
+
 ## Configure App Store Connect access
 
 Set these environment variables in your shell or in your AI client's MCP

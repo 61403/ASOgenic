@@ -15,6 +15,7 @@ required = [
   "src/asogenic/errors.py",
   "src/asogenic/local_runtime.py",
   "src/asogenic/local_server.py",
+  "src/asogenic/local_setup.py",
   "src/asogenic/logging_config.py",
   "src/asogenic/models/__init__.py",
   "src/asogenic/release.py",
@@ -29,6 +30,7 @@ required = [
   "SUPPORT.md",
   "tests/test_asc_client_contract.py",
   "tests/test_local_stdio.py",
+  "tests/test_local_setup.py",
   "uv.lock",
 ]
 
@@ -38,7 +40,7 @@ status = "approved"
 [build]
 status = "approved"
 distribution = "asogenic"
-version = "1.5.3"
+version = "1.5.4"
 build_backend = "hatchling.build"
 
 [build.approvals]
@@ -51,9 +53,14 @@ local_boundary_review = true
 
 [build.evidence]
 release_owner = "61403"
-approved_at = "2026-11-20"
+approved_at = "2026-12-03"
 license = "MIT"
 history_scope = "The public repository begins from the reviewed release candidate."
+reviewed_source_head = "6e7d03947c4cc13720e2dccd300bc6374b88cacb"
+reviewer = "Codex assistant; automated and code review, not an independent human reviewer"
+approval_context = "User requested completion of release checks, manifest update and push on 2026-12-03."
+review_summary = "Public baseline and changes inventoried; source and six reachable commits scanned; allowlist, local boundary, 222 source tests and dependency lock checked. Wheel and sdist checks run separately after preflight."
+independent_review = "pending"
 
 # Source package files required by the standalone local server and its catalog.
 [[files]]
@@ -133,6 +140,9 @@ source = "src/asogenic/local_runtime.py"
 
 [[files]]
 source = "src/asogenic/local_server.py"
+
+[[files]]
+source = "src/asogenic/local_setup.py"
 
 [[files]]
 source = "src/asogenic/logging_config.py"
@@ -311,4 +321,160 @@ source = "tests/test_asc_client_contract.py"
 source = "tests/test_local_stdio.py"
 
 [[files]]
+source = "tests/test_local_setup.py"
+
+[[files]]
 source = "uv.lock"
+
+[[files]]
+source = "src/asogenic/aso/keyword_audit.py"
+
+[[files]]
+source = "src/asogenic/aso/keyword_evidence.py"
+
+[[files]]
+source = "src/asogenic/local_visual.py"
+
+[[files]]
+source = "src/asogenic/services/apple_ads_auth.py"
+
+[[files]]
+source = "src/asogenic/services/local_snapshots.py"
+
+[[files]]
+source = "src/asogenic/services/snapshot_store.py"
+
+[[files]]
+source = "src/asogenic/tools/analytics.py"
+
+[[files]]
+source = "src/asogenic/tools/app_events.py"
+
+[[files]]
+source = "src/asogenic/tools/app_tags.py"
+
+[[files]]
+source = "src/asogenic/tools/apple_ads.py"
+
+[[files]]
+source = "src/asogenic/tools/image_validation.py"
+
+[[files]]
+source = "src/asogenic/tools/keyword_audit.py"
+
+[[files]]
+source = "src/asogenic/tools/keyword_evidence.py"
+
+[[files]]
+source = "src/asogenic/tools/report_compare.py"
+
+[[files]]
+source = "src/asogenic/tools/sales_reports.py"
+
+[[files]]
+source = "src/asogenic/tools/screenshot_download.py"
+
+[[files]]
+source = "src/asogenic/tools/search_advice.py"
+
+[[files]]
+source = "src/asogenic/tools/search_analysis.py"
+
+[[files]]
+source = "src/asogenic/tools/snapshots.py"
+
+[[files]]
+source = "src/asogenic/tools/visual_apply.py"
+
+[[files]]
+source = "src/asogenic/tools/visual_batch.py"
+
+[[files]]
+source = "src/asogenic/tools/visual_plan.py"
+
+[[files]]
+source = "src/asogenic/tools/visual_upload_batch.py"
+
+[[files]]
+source = "src/asogenic/tools/visual_verify.py"
+
+[[files]]
+source = "tests/__init__.py"
+
+[[files]]
+source = "tests/test_app_events.py"
+
+[[files]]
+source = "tests/test_app_tags.py"
+
+[[files]]
+source = "tests/test_apple_ads.py"
+
+[[files]]
+source = "tests/test_apple_ads_auth.py"
+
+[[files]]
+source = "tests/test_beta_feedback_inventory.py"
+
+[[files]]
+source = "tests/test_evidence_research.py"
+
+[[files]]
+source = "tests/test_image_validation.py"
+
+[[files]]
+source = "tests/test_keyword_audit_evidence.py"
+
+[[files]]
+source = "tests/test_local_research_plan.py"
+
+[[files]]
+source = "tests/test_local_snapshots.py"
+
+[[files]]
+source = "tests/test_local_visual.py"
+
+[[files]]
+source = "tests/test_report_compare.py"
+
+[[files]]
+source = "tests/test_review_summaries.py"
+
+[[files]]
+source = "tests/test_screenshot_download.py"
+
+[[files]]
+source = "tests/test_search_advice.py"
+
+[[files]]
+source = "tests/test_search_analysis.py"
+
+[[files]]
+source = "tests/test_tools_analytics.py"
+
+[[files]]
+source = "tests/test_tools_sales_reports.py"
+
+[[files]]
+source = "tests/test_tools_snapshots.py"
+
+[[files]]
+source = "tests/test_visual_apply.py"
+
+[[files]]
+source = "tests/test_visual_batch.py"
+
+[[files]]
+source = "tests/test_visual_plan.py"
+
+[[files]]
+source = "tests/test_visual_upload_batch.py"
+
+[[files]]
+source = "tests/test_visual_verify.py"
+
+[[files]]
+source = "tests/test_local_catalog.py"
+
+[[files]]
+source = "tests/fixtures/local_tool_names.json"

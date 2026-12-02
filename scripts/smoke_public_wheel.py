@@ -144,6 +144,7 @@ def smoke_wheel(wheel: Path) -> set[str]:
         venv.EnvBuilder(with_pip=True).create(environment)
         python = environment / ("Scripts/python.exe" if os.name == "nt" else "bin/python")
         executable = environment / ("Scripts/asogenic-local.exe" if os.name == "nt" else "bin/asogenic-local")
+        setup = environment / ("Scripts/asogenic-setup.exe" if os.name == "nt" else "bin/asogenic-setup")
         installed = subprocess.run(
             [str(python), "-m", "pip", "install", str(wheel.resolve())],
             text=True,
@@ -173,6 +174,11 @@ def smoke_wheel(wheel: Path) -> set[str]:
             raise SmokeError(f"installed wheel boundary check failed:\n{import_check.stderr}")
         if not executable.is_file():
             raise SmokeError("wheel did not install the asogenic-local entry point")
+        if not setup.is_file():
+            raise SmokeError("wheel did not install the asogenic-setup entry point")
+        setup_help = subprocess.run([str(setup), "--help"], cwd=root, text=True, capture_output=True, check=False)
+        if setup_help.returncode or "claude-code" not in setup_help.stdout or "vscode" not in setup_help.stdout:
+            raise SmokeError("installed setup command did not display client options")
         return _stdio_inventory(
             [str(executable)],
             environment={
