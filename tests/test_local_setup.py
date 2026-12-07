@@ -7,6 +7,15 @@ from cryptography.hazmat.primitives.asymmetric import ec
 from asogenic import local_setup
 
 
+def test_reported_release_matches_package_version():
+    import tomllib
+    from asogenic import __version__
+    from asogenic.release import SERVER_VERSION
+
+    metadata = tomllib.loads((Path(__file__).parents[1] / "pyproject.toml").read_text())
+    assert SERVER_VERSION == __version__ == metadata["project"]["version"]
+
+
 def test_guided_setup_imports_credentials_and_registers_without_secrets(monkeypatch, tmp_path: Path):
     key = ec.generate_private_key(ec.SECP256R1())
     key_path = tmp_path / "private key.p8"
