@@ -4,16 +4,67 @@ from __future__ import annotations
 import argparse
 import asyncio
 import getpass
+import importlib.metadata
 import json
 import os
+import re
 import shlex
 import shutil
 import subprocess
 import sys
 import tempfile
+import urllib.request
 from pathlib import Path
 
 _KEYS = ("ASC_KEY_ID", "ASC_ISSUER_ID", "ASC_P8_PATH")
+_RELEASE_URL = "https://api.github.com/repos/61403/ASOgenic/releases/latest"
+_REPOSITORY_URL = "https://github.com/61403/ASOgenic.git"
+_UPDATE_GUARD = "ASOGENIC_UPDATE_CHILD"
+
+
+def _stable_version(value: str) -> tuple[int, int, int] | None:
+    match = re.fullmatch(r"v?(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)", value)
+    return tuple(map(int, match.groups())) if match else None
+
+
+def try_auto_update(*, direct: bool = False) -> None:
+    """Prepare a newer stable release before starting; retain the installed copy on failure."""
+    if os.environ.get("ASOGENIC_AUTO_UPDATE", "1") == "0" or os.environ.get(_UPDATE_GUARD) == "1":
+        return
+    uvx = shutil.which("uvx")
+    if not uvx:
+        return
+    try:
+        current = _stable_version(importlib.metadata.version("asogenic"))
+        if current is None:
+            return
+        request = urllib.request.Request(_RELEASE_URL, headers={"Accept": "application/vnd.github+json", "User-Agent": "asogenic-local-updater"})
+        with urllib.request.urlopen(request, timeout=3) as response:
+            release = json.loads(response.read(65537))
+        if not isinstance(release, dict) or release.get("draft") or release.get("prerelease"):
+            return
+        tag = release.get("tag_name")
+        version = _stable_version(tag) if isinstance(tag, str) else None
+        if version is None or version <= current:
+            return
+        source = f"git+{_REPOSITORY_URL}@{tag}"
+        env = os.environ.copy()
+        # Installation runs before credentials are loaded; avoid passing inherited secrets to build tools.
+        for key in (*_KEYS, "ASC_P8_PEM", "ASOGENIC_POOL_SECRET"):
+            env.pop(key, None)
+        env[_UPDATE_GUARD] = "1"
+        check = subprocess.run([uvx, "--from", source, "asogenic-setup", "--help"],
+                               stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                               stderr=subprocess.DEVNULL, env=env, timeout=30, check=False)
+        if check.returncode:
+            return
+        # Reuse the tested environment without another network request. The child loads credentials.
+        child_env = os.environ.copy()
+        child_env[_UPDATE_GUARD] = "1"
+        command = ["asogenic-local"] if direct else ["asogenic-setup", "serve"]
+        os.execve(uvx, [uvx, "--offline", "--from", source, *command], child_env)
+    except (OSError, ValueError, TypeError, subprocess.TimeoutExpired, importlib.metadata.PackageNotFoundError):
+        return
 
 
 def credential_path() -> Path:
@@ -236,6 +287,7 @@ async def doctor(live: bool) -> int:
 
 
 def serve() -> None:
+    try_auto_update()
     # Values are read at launch rather than copied into Codex's configuration.
     values = read_env(credential_path())
     os.environ.pop("ASC_P8_PEM", None)
@@ -243,6 +295,14 @@ def serve() -> None:
         os.environ.pop(key, None)
         if key in values:
             os.environ[key] = values[key]
+    from asogenic.local_server import main
+
+    main()
+
+
+def serve_direct() -> None:
+    """Start with credentials provided by the client environment."""
+    try_auto_update(direct=True)
     from asogenic.local_server import main
 
     main()

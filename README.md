@@ -23,6 +23,7 @@ hosted ASOgenic experience.
 ## Requirements
 
 - Python 3.11 or later
+- [uv](https://docs.astral.sh/uv/getting-started/installation/) (provides `uvx` for automatic updates; optional for a fixed installation)
 - An App Store Connect API key with access appropriate for the actions you
   intend to take
 - Your key ID, issuer ID, and the path to the downloaded `.p8` private-key
@@ -45,6 +46,33 @@ python -m pip install .
 On Windows, activate with `.venv\\Scripts\\Activate.ps1`. The executable is
 then `.venv\\Scripts\\asogenic-local.exe` instead of
 `.venv/bin/asogenic-local`.
+
+## Updates
+
+With `uvx` on the MCP client's PATH, ASOgenic checks GitHub's latest published
+stable release when the client starts the server. If that release has a newer
+numeric `vX.Y.Z` tag, it prepares the tagged source in uv's isolated cache and
+starts it for that session. Already-running servers are not interrupted.
+Drafts, prereleases and releases without numeric tags are ignored. Release tags
+must match the package version. A stable GitHub Release must actually be published
+before this can deliver updates; pushing to `main` alone does not trigger one.
+
+If `uvx` is missing, the network or GitHub is unavailable, or installation fails,
+the server starts the copy installed in the virtual environment. That fallback may
+be older than a release used in an earlier session. Update checks use GitHub and
+can delay startup; no App Store Connect credentials are passed to the installation
+subprocess. The started server still receives its normal credentials. Set
+`ASOGENIC_AUTO_UPDATE=0` in the MCP server environment to keep the installed copy
+and disable update checks. To pin a specific release, install that release into
+the virtual environment and disable auto-updates. Updating the launcher itself
+requires a manual reinstall.
+
+Existing installations must first update the checkout and run
+`.venv/bin/python -m pip install .` (on Windows use `.venv\\Scripts\\python.exe`),
+then restart the client. Existing guided or direct registrations continue to use
+their current paths. If the client cannot find `uvx`, add it to the environment
+visible to the client; a terminal PATH is not always inherited by desktop apps.
+Call `asogenic_list_capabilities` in a new session to inspect the running version.
 
 ## Guided client setup
 

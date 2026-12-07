@@ -54,6 +54,13 @@ Every pull request is checked against `release/public-artifact.toml`. Add a
 file only when it has been reviewed for provenance, licensing, and secrets. Do
 not weaken the allowlist just to include unreviewed material.
 
+To deliver automatic updates, publish a non-draft, non-prerelease GitHub Release
+with an immutable `vX.Y.Z` tag matching `pyproject.toml` after the complete public
+artifact gate and release review pass. Do not move or reuse a published tag. The
+updater uses the latest GitHub Release, not the default branch, and installs the
+tagged source using uv. A pushed commit or a tag without a published release is
+not an automatic update. Test the release and its fallback path before publication.
+
 ## Review expectations
 
 Maintainers aim to acknowledge good-faith contributions promptly. A pull
