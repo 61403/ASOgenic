@@ -7,6 +7,15 @@ from cryptography.hazmat.primitives.asymmetric import ec
 from asogenic import local_setup
 
 
+def test_reported_release_matches_package_version():
+    import tomllib
+    from asogenic import __version__
+    from asogenic.release import SERVER_VERSION
+
+    metadata = tomllib.loads((Path(__file__).parents[1] / "pyproject.toml").read_text())
+    assert SERVER_VERSION == __version__ == metadata["project"]["version"]
+
+
 def test_guided_setup_imports_credentials_and_registers_without_secrets(monkeypatch, tmp_path: Path):
     key = ec.generate_private_key(ec.SECP256R1())
     key_path = tmp_path / "private key.p8"
@@ -140,3 +149,93 @@ def test_existing_pool_secret_can_be_read_when_chmod_is_blocked(monkeypatch, tmp
 
     monkeypatch.setattr(Path, 'chmod', deny_chmod)
     assert LocalRuntime().ensure_pool_signing_secret() == secret
+
+
+def test_auto_update_prepares_release_without_credentials_and_execs_offline(monkeypatch):
+    import io
+    import json
+    import pytest
+
+    monkeypatch.setattr(local_setup.shutil, "which", lambda name: "/usr/bin/uvx")
+    monkeypatch.setattr(local_setup.importlib.metadata, "version", lambda name: "1.5.4")
+    monkeypatch.setattr(local_setup.urllib.request, "urlopen", lambda *args, **kwargs: io.BytesIO(json.dumps({"tag_name": "v1.6.0", "draft": False, "prerelease": False}).encode()))
+    monkeypatch.setenv("ASC_KEY_ID", "secret-id")
+    monkeypatch.setenv("ASOGENIC_POOL_SECRET", "pool-secret")
+    monkeypatch.delenv("ASOGENIC_AUTO_UPDATE", raising=False)
+    monkeypatch.delenv(local_setup._UPDATE_GUARD, raising=False)
+    calls = []
+    def run(args, **kwargs):
+        calls.append((args, kwargs))
+        return SimpleNamespace(returncode=0)
+    def execute(path, args, env):
+        calls.append((args, env))
+        raise RuntimeError("exec")
+    monkeypatch.setattr(local_setup.subprocess, "run", run)
+    monkeypatch.setattr(local_setup.os, "execve", execute)
+    with pytest.raises(RuntimeError, match="exec"):
+        local_setup.try_auto_update()
+    assert "@v1.6.0" in calls[0][0][2]
+    assert "ASC_KEY_ID" not in calls[0][1]["env"]
+    assert "ASOGENIC_POOL_SECRET" not in calls[0][1]["env"]
+    assert "--offline" in calls[1][0]
+    assert calls[1][1]["ASC_KEY_ID"] == "secret-id"
+    assert calls[1][1]["ASOGENIC_POOL_SECRET"] == "pool-secret"
+    assert calls[1][1][local_setup._UPDATE_GUARD] == "1"
+
+
+def test_auto_update_ignores_bad_old_or_prerelease_tags(monkeypatch):
+    import io
+    import json
+    monkeypatch.setattr(local_setup.shutil, "which", lambda name: "/usr/bin/uvx")
+    monkeypatch.setattr(local_setup.importlib.metadata, "version", lambda name: "1.5.4")
+    monkeypatch.delenv("ASOGENIC_AUTO_UPDATE", raising=False)
+    monkeypatch.delenv(local_setup._UPDATE_GUARD, raising=False)
+    def forbidden(*args, **kwargs):
+        raise AssertionError("must not install")
+    monkeypatch.setattr(local_setup.subprocess, "run", forbidden)
+    for release in ({"tag_name": "v1.5.4"}, {"tag_name": "v1.5.3"},
+                    {"tag_name": "v1.9.0;bad"}, {"tag_name": "v2.0.0", "prerelease": True},
+                    {"tag_name": "v2.0.0", "draft": True}):
+        monkeypatch.setattr(local_setup.urllib.request, "urlopen", lambda *args, **kwargs: io.BytesIO(json.dumps(release).encode()))
+        local_setup.try_auto_update()
+
+
+def test_auto_update_falls_back_when_offline_or_install_fails(monkeypatch):
+    import io
+    monkeypatch.setattr(local_setup.shutil, "which", lambda name: "/usr/bin/uvx")
+    monkeypatch.setattr(local_setup.importlib.metadata, "version", lambda name: "1.5.4")
+    monkeypatch.delenv("ASOGENIC_AUTO_UPDATE", raising=False)
+    monkeypatch.delenv(local_setup._UPDATE_GUARD, raising=False)
+    def offline(*args, **kwargs):
+        raise OSError("offline")
+    monkeypatch.setattr(local_setup.urllib.request, "urlopen", offline)
+    local_setup.try_auto_update()
+    monkeypatch.setattr(local_setup.urllib.request, "urlopen", lambda *args, **kwargs: io.BytesIO(b'{"tag_name":"v2.0.0"}'))
+    monkeypatch.setattr(local_setup.subprocess, "run", lambda *args, **kwargs: SimpleNamespace(returncode=1))
+    monkeypatch.setattr(local_setup.os, "execve", lambda *args: (_ for _ in ()).throw(AssertionError("must not exec")))
+    local_setup.try_auto_update()
+    monkeypatch.setenv("ASOGENIC_AUTO_UPDATE", "0")
+    monkeypatch.setattr(local_setup.urllib.request, "urlopen", lambda *args, **kwargs: (_ for _ in ()).throw(AssertionError("must not check")))
+    local_setup.try_auto_update()
+
+
+def test_direct_launch_preserves_environment_and_avoids_update_recursion(monkeypatch):
+    import io
+    import pytest
+    monkeypatch.setattr(local_setup.shutil, "which", lambda name: "/usr/bin/uvx")
+    monkeypatch.setattr(local_setup.importlib.metadata, "version", lambda name: "1.5.4")
+    monkeypatch.setattr(local_setup.urllib.request, "urlopen", lambda *args, **kwargs: io.BytesIO(b'{"tag_name":"v2.0.0"}'))
+    monkeypatch.setattr(local_setup.subprocess, "run", lambda *args, **kwargs: SimpleNamespace(returncode=0))
+    monkeypatch.delenv("ASOGENIC_AUTO_UPDATE", raising=False)
+    monkeypatch.delenv(local_setup._UPDATE_GUARD, raising=False)
+    monkeypatch.setenv("ASC_P8_PATH", "/private/key.p8")
+    def execute(path, args, env):
+        assert args[-1] == "asogenic-local"
+        assert env["ASC_P8_PATH"] == "/private/key.p8"
+        raise RuntimeError("exec")
+    monkeypatch.setattr(local_setup.os, "execve", execute)
+    with pytest.raises(RuntimeError, match="exec"):
+        local_setup.try_auto_update(direct=True)
+    monkeypatch.setenv(local_setup._UPDATE_GUARD, "1")
+    monkeypatch.setattr(local_setup.urllib.request, "urlopen", lambda *args, **kwargs: (_ for _ in ()).throw(AssertionError("must not check")))
+    local_setup.try_auto_update(direct=True)

@@ -1,6 +1,6 @@
 [project]
 name = "asogenic"
-version = "1.5.4"
+version = "1.5.5"
 description = "Local stdio MCP server for App Store Connect and ASO workflows"
 license = "MIT"
 requires-python = ">=3.11"
@@ -18,7 +18,7 @@ test = [
 ]
 
 [project.scripts]
-asogenic-local = "asogenic.local_server:main"
+asogenic-local = "asogenic.local_setup:serve_direct"
 asogenic-setup = "asogenic.local_setup:main"
 asogenic-visual = "asogenic.local_visual:main"
 
