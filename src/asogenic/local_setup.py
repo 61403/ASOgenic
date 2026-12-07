@@ -13,11 +13,14 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import urllib.error
+import urllib.parse
 import urllib.request
 from pathlib import Path
 
 _KEYS = ("ASC_KEY_ID", "ASC_ISSUER_ID", "ASC_P8_PATH")
 _RELEASE_URL = "https://api.github.com/repos/61403/ASOgenic/releases/latest"
+_RELEASE_REDIRECT = "https://github.com/61403/ASOgenic/releases/latest"
 _REPOSITORY_URL = "https://github.com/61403/ASOgenic.git"
 _UPDATE_GUARD = "ASOGENIC_UPDATE_CHILD"
 
@@ -25,6 +28,32 @@ _UPDATE_GUARD = "ASOGENIC_UPDATE_CHILD"
 def _stable_version(value: str) -> tuple[int, int, int] | None:
     match = re.fullmatch(r"v?(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)", value)
     return tuple(map(int, match.groups())) if match else None
+
+
+def _latest_release_tag() -> str | None:
+    headers = {"Accept": "application/vnd.github+json", "User-Agent": "asogenic-local-updater"}
+    request = urllib.request.Request(_RELEASE_URL, headers=headers)
+    try:
+        with urllib.request.urlopen(request, timeout=3) as response:
+            release = json.loads(response.read(65537))
+    except urllib.error.HTTPError as exc:
+        if exc.code not in (403, 429):
+            raise
+        # GitHub's unauthenticated API rate limit can be shared by many users.
+        # Its public latest-release redirect provides the same stable-release tag.
+        request = urllib.request.Request(_RELEASE_REDIRECT, headers=headers, method="HEAD")
+        with urllib.request.urlopen(request, timeout=3) as response:
+            target = urllib.parse.urlsplit(response.geturl())
+        prefix = "/61403/ASOgenic/releases/tag/"
+        if (target.scheme != "https" or target.netloc.lower() != "github.com" or
+                target.query or target.fragment or not target.path.startswith(prefix)):
+            return None
+        tag = target.path.removeprefix(prefix)
+        return tag if _stable_version(tag) else None
+    if not isinstance(release, dict) or release.get("draft") or release.get("prerelease"):
+        return None
+    tag = release.get("tag_name")
+    return tag if isinstance(tag, str) else None
 
 
 def try_auto_update(*, direct: bool = False) -> None:
@@ -38,13 +67,8 @@ def try_auto_update(*, direct: bool = False) -> None:
         current = _stable_version(importlib.metadata.version("asogenic"))
         if current is None:
             return
-        request = urllib.request.Request(_RELEASE_URL, headers={"Accept": "application/vnd.github+json", "User-Agent": "asogenic-local-updater"})
-        with urllib.request.urlopen(request, timeout=3) as response:
-            release = json.loads(response.read(65537))
-        if not isinstance(release, dict) or release.get("draft") or release.get("prerelease"):
-            return
-        tag = release.get("tag_name")
-        version = _stable_version(tag) if isinstance(tag, str) else None
+        tag = _latest_release_tag()
+        version = _stable_version(tag) if tag else None
         if version is None or version <= current:
             return
         source = f"git+{_REPOSITORY_URL}@{tag}"
@@ -53,16 +77,22 @@ def try_auto_update(*, direct: bool = False) -> None:
         for key in (*_KEYS, "ASC_P8_PEM", "ASOGENIC_POOL_SECRET"):
             env.pop(key, None)
         env[_UPDATE_GUARD] = "1"
-        check = subprocess.run([uvx, "--from", source, "asogenic-setup", "--help"],
-                               stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
-                               stderr=subprocess.DEVNULL, env=env, timeout=30, check=False)
+        probe = ("import importlib.metadata, json, sys; "
+                 "print(json.dumps([sys.executable, importlib.metadata.version('asogenic')]))")
+        check = subprocess.run([uvx, "--from", source, "python", "-c", probe],
+                               stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                               stderr=subprocess.DEVNULL, env=env, timeout=30, check=False, text=True)
         if check.returncode:
             return
-        # Reuse the tested environment without another network request. The child loads credentials.
+        python, installed = json.loads(check.stdout)
+        if (not isinstance(python, str) or not Path(python).is_absolute() or
+                not isinstance(installed, str) or _stable_version(installed) != version):
+            return
+        # Start the prepared environment directly, avoiding a second Git resolution.
         child_env = os.environ.copy()
         child_env[_UPDATE_GUARD] = "1"
-        command = ["asogenic-local"] if direct else ["asogenic-setup", "serve"]
-        os.execve(uvx, [uvx, "--offline", "--from", source, *command], child_env)
+        command = ["-m", "asogenic.local_server"] if direct else ["-m", "asogenic.local_setup", "serve"]
+        os.execve(python, [python, *command], child_env)
     except (OSError, ValueError, TypeError, subprocess.TimeoutExpired, importlib.metadata.PackageNotFoundError):
         return
 

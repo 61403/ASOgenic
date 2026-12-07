@@ -166,7 +166,7 @@ def test_auto_update_prepares_release_without_credentials_and_execs_offline(monk
     calls = []
     def run(args, **kwargs):
         calls.append((args, kwargs))
-        return SimpleNamespace(returncode=0)
+        return SimpleNamespace(returncode=0, stdout='["/tmp/uv-env/bin/python", "1.6.0"]')
     def execute(path, args, env):
         calls.append((args, env))
         raise RuntimeError("exec")
@@ -177,7 +177,7 @@ def test_auto_update_prepares_release_without_credentials_and_execs_offline(monk
     assert "@v1.6.0" in calls[0][0][2]
     assert "ASC_KEY_ID" not in calls[0][1]["env"]
     assert "ASOGENIC_POOL_SECRET" not in calls[0][1]["env"]
-    assert "--offline" in calls[1][0]
+    assert calls[1][0] == ["/tmp/uv-env/bin/python", "-m", "asogenic.local_setup", "serve"]
     assert calls[1][1]["ASC_KEY_ID"] == "secret-id"
     assert calls[1][1]["ASOGENIC_POOL_SECRET"] == "pool-secret"
     assert calls[1][1][local_setup._UPDATE_GUARD] == "1"
@@ -214,6 +214,8 @@ def test_auto_update_falls_back_when_offline_or_install_fails(monkeypatch):
     monkeypatch.setattr(local_setup.subprocess, "run", lambda *args, **kwargs: SimpleNamespace(returncode=1))
     monkeypatch.setattr(local_setup.os, "execve", lambda *args: (_ for _ in ()).throw(AssertionError("must not exec")))
     local_setup.try_auto_update()
+    monkeypatch.setattr(local_setup.subprocess, "run", lambda *args, **kwargs: SimpleNamespace(returncode=0, stdout='["/tmp/uv-env/bin/python", "1.9.0"]'))
+    local_setup.try_auto_update()  # The tag is v2.0.0; reject a mismatched package.
     monkeypatch.setenv("ASOGENIC_AUTO_UPDATE", "0")
     monkeypatch.setattr(local_setup.urllib.request, "urlopen", lambda *args, **kwargs: (_ for _ in ()).throw(AssertionError("must not check")))
     local_setup.try_auto_update()
@@ -225,12 +227,12 @@ def test_direct_launch_preserves_environment_and_avoids_update_recursion(monkeyp
     monkeypatch.setattr(local_setup.shutil, "which", lambda name: "/usr/bin/uvx")
     monkeypatch.setattr(local_setup.importlib.metadata, "version", lambda name: "1.5.4")
     monkeypatch.setattr(local_setup.urllib.request, "urlopen", lambda *args, **kwargs: io.BytesIO(b'{"tag_name":"v2.0.0"}'))
-    monkeypatch.setattr(local_setup.subprocess, "run", lambda *args, **kwargs: SimpleNamespace(returncode=0))
+    monkeypatch.setattr(local_setup.subprocess, "run", lambda *args, **kwargs: SimpleNamespace(returncode=0, stdout='["/tmp/uv-env/bin/python", "2.0.0"]'))
     monkeypatch.delenv("ASOGENIC_AUTO_UPDATE", raising=False)
     monkeypatch.delenv(local_setup._UPDATE_GUARD, raising=False)
     monkeypatch.setenv("ASC_P8_PATH", "/private/key.p8")
     def execute(path, args, env):
-        assert args[-1] == "asogenic-local"
+        assert args == ["/tmp/uv-env/bin/python", "-m", "asogenic.local_server"]
         assert env["ASC_P8_PATH"] == "/private/key.p8"
         raise RuntimeError("exec")
     monkeypatch.setattr(local_setup.os, "execve", execute)
@@ -239,3 +241,46 @@ def test_direct_launch_preserves_environment_and_avoids_update_recursion(monkeyp
     monkeypatch.setenv(local_setup._UPDATE_GUARD, "1")
     monkeypatch.setattr(local_setup.urllib.request, "urlopen", lambda *args, **kwargs: (_ for _ in ()).throw(AssertionError("must not check")))
     local_setup.try_auto_update(direct=True)
+
+
+def test_release_lookup_uses_verified_redirect_when_api_rate_limited(monkeypatch):
+    import io
+    import urllib.error
+
+    class Response(io.BytesIO):
+        def __init__(self, target):
+            super().__init__()
+            self.target = target
+        def geturl(self):
+            return self.target
+
+    targets = [
+        ("https://github.com/61403/ASOgenic/releases/tag/v1.5.5", "v1.5.5"),
+        ("https://example.com/61403/ASOgenic/releases/tag/v1.5.5", None),
+        ("https://github.com/other/repo/releases/tag/v1.5.5", None),
+        ("https://github.com/61403/ASOgenic/releases/tag/v1.5.5/extra", None),
+        ("https://github.com/61403/ASOgenic/releases/tag/v1.5.5?x=1", None),
+    ]
+    for target, expected in targets:
+        calls = []
+        def fetch(request, **kwargs):
+            calls.append(request)
+            if len(calls) == 1:
+                raise urllib.error.HTTPError(request.full_url, 403, "rate limited", {}, None)
+            return Response(target)
+        monkeypatch.setattr(local_setup.urllib.request, "urlopen", fetch)
+        assert local_setup._latest_release_tag() == expected
+        assert calls[1].get_method() == "HEAD"
+
+
+def test_release_lookup_does_not_bypass_other_api_errors(monkeypatch):
+    import pytest
+    import urllib.error
+    calls = []
+    def fetch(request, **kwargs):
+        calls.append(request)
+        raise urllib.error.HTTPError(request.full_url, 404, "not found", {}, None)
+    monkeypatch.setattr(local_setup.urllib.request, "urlopen", fetch)
+    with pytest.raises(urllib.error.HTTPError):
+        local_setup._latest_release_tag()
+    assert len(calls) == 1
