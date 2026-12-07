@@ -22,7 +22,7 @@ hosted ASOgenic experience.
 
 ## Requirements
 
-- Python 3.11 or later
+- Python 3.11 or later and Git
 - [uv](https://docs.astral.sh/uv/getting-started/installation/) (provides `uvx` for automatic updates; optional for a fixed installation)
 - An App Store Connect API key with access appropriate for the actions you
   intend to take
@@ -34,6 +34,8 @@ an issue, or share it with an AI agent.
 
 ## Install from source
 
+macOS and Linux:
+
 ```sh
 git clone https://github.com/61403/ASOgenic.git
 cd ASOgenic
@@ -43,9 +45,20 @@ python -m pip install --upgrade pip
 python -m pip install .
 ```
 
-On Windows, activate with `.venv\\Scripts\\Activate.ps1`. The executable is
-then `.venv\\Scripts\\asogenic-local.exe` instead of
-`.venv/bin/asogenic-local`.
+Windows PowerShell (no activation required):
+
+```powershell
+git clone https://github.com/61403/ASOgenic.git
+Set-Location ASOgenic
+py -3 -m venv .venv
+.\.venv\Scripts\python.exe -m pip install --upgrade pip
+.\.venv\Scripts\python.exe -m pip install .
+```
+
+The selected Python must be 3.11 or newer. The Windows server executable is
+`.\.venv\Scripts\asogenic-local.exe`. The macOS/Linux shell commands in the
+manual client examples below use Unix paths and line continuations; on Windows,
+use guided setup or the client's settings UI with Windows paths instead.
 
 ## Updates
 
@@ -67,12 +80,39 @@ and disable update checks. To pin a specific release, install that release into
 the virtual environment and disable auto-updates. Updating the launcher itself
 requires a manual reinstall.
 
-Existing installations must first update the checkout and run
-`.venv/bin/python -m pip install .` (on Windows use `.venv\\Scripts\\python.exe`),
-then restart the client. Existing guided or direct registrations continue to use
-their current paths. If the client cannot find `uvx`, add it to the environment
-visible to the client; a terminal PATH is not always inherited by desktop apps.
-Call `asogenic_list_capabilities` in a new session to inspect the running version.
+### Upgrade an existing installation
+
+Users on 1.5.4 or 1.5.5 need a one-time manual reinstall to get the corrected
+updater. From a clean source checkout on its tracking branch, on macOS or Linux:
+
+```sh
+git pull --ff-only
+.venv/bin/python -m pip install .
+```
+
+In Windows PowerShell, from the checkout:
+
+```powershell
+git pull --ff-only
+.\.venv\Scripts\python.exe -m pip install .
+```
+
+If Git refuses the pull, resolve local changes or branch state first. Restart the
+client or reload MCP, and call `asogenic_list_capabilities` in a new session to
+inspect the running version. Existing guided or direct registrations and credential
+files remain usable when their paths are unchanged. For future automatic updates,
+ensure `uvx` is on the PATH visible to the MCP client: check `command -v uvx` on
+macOS/Linux or `Get-Command uvx` in PowerShell. Desktop apps may inherit a different
+PATH than a terminal, and remote workspaces need `uvx` in the environment where the
+server runs. If it is unavailable, install uv, make it visible to the client and
+restart the client. The installed copy continues to work without `uvx`.
+
+Set `ASOGENIC_AUTO_UPDATE=0` in the MCP client's server environment to disable
+checks; setting it in a terminal affects only processes launched from that terminal.
+If you set it as a workaround for 1.5.5, remove it from the client environment and
+restart the client to enable future updates. Update startup was validated on macOS;
+the Windows and Linux commands below have not been validated end-to-end in this
+release.
 
 ## Guided client setup
 
@@ -88,6 +128,12 @@ Run `asogenic-setup doctor` for local startup and JWT checks, or add `--live` fo
 read-only App Store Connect request. Client and credential setup must be performed where
 the MCP server executes, including remote workspaces and containers.
 
+Without activating the virtual environment, run guided setup on macOS/Linux with
+`.venv/bin/asogenic-setup` or on Windows PowerShell with
+`.\.venv\Scripts\asogenic-setup.exe`. For example, append `codex` to configure
+Codex, or `doctor` to check the local server. Use your client's settings to add
+`ASOGENIC_AUTO_UPDATE=0` if you want to disable updates for that client.
+
 ## Configure App Store Connect access
 
 Set these environment variables in your shell or in your AI client's MCP
@@ -99,11 +145,21 @@ export ASC_ISSUER_ID="YOUR_ISSUER_ID"
 export ASC_P8_PATH="$HOME/.config/asogenic/AuthKey_YOUR_KEY_ID.p8"
 ```
 
+For the current Windows PowerShell session:
+
+```powershell
+$env:ASC_KEY_ID = "YOUR_KEY_ID"
+$env:ASC_ISSUER_ID = "YOUR_ISSUER_ID"
+$env:ASC_P8_PATH = "C:\path\to\AuthKey_YOUR_KEY_ID.p8"
+```
+
 Start the server manually to confirm it can launch:
 
 ```sh
 .venv/bin/asogenic-local
 ```
+
+On Windows PowerShell use `.\.venv\Scripts\asogenic-local.exe`.
 
 The server communicates over standard input/output, so a successful manual
 launch may appear to wait silently. Stop it with `Ctrl+C`; your AI client
