@@ -149,6 +149,7 @@ def preview_screenshot_contact_sheet(*, images: list[dict[str, Any]]) -> dict[st
             raise validation_error("contact-sheet image exceeds the preview size limit", field_name="images")
         with ExitStack() as stack:
             staged_id = item.get("staged_upload_id")
+            expected: str | None
             if staged_id is not None:
                 if item.get("image_base64") is not None or item.get("image_path") is not None:
                     raise validation_error("provide only one media source", field_name="images")
