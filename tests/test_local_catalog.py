@@ -111,3 +111,25 @@ def test_screenshot_delivery_failure_reports_unknown_with_uploaded_id(monkeypatc
         display_type="APP_IPHONE_67", file_name="image.png", source=SimpleNamespace(size=1, checksum="hash"), image={})
     assert result["screenshot_id"] == "shot" and result["asset_delivery_state"] is None
     assert "unknown" in result["note"] and result["delivery_verification_error"]
+
+
+def test_availability_updates_confirmed_preorder_and_reads_back(monkeypatch):
+    from types import SimpleNamespace
+    from asogenic.tools import release_setup
+
+    class Client:
+        def __init__(self):
+            self.row = {"id": "record", "attributes": {"available": False, "preOrderEnabled": True},
+                        "relationships": {"territory": {"data": {"id": "USA"}}}}
+        def find_app_by_bundle_id(self, _):
+            return SimpleNamespace(id="app")
+        def get_app_availability(self, _):
+            return [self.row]
+        def set_territory_availability(self, record_id, *, available):
+            assert record_id == "record"
+            self.row["attributes"]["available"] = available
+
+    client = Client()
+    monkeypatch.setattr(release_setup.context, "get_asc_client", lambda: client)
+    result = release_setup.set_app_availability(app_id="com.example.app", available=True, territory_ids=["USA"])
+    assert result["verified"] and client.row["attributes"]["available"]
