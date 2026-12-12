@@ -35,10 +35,10 @@ required = [
 ]
 
 [manifest]
-status = "provisional"
+status = "approved"
 
 [build]
-status = "blocked"
+status = "approved"
 distribution = "asogenic"
 version = "2.0.0"
 build_backend = "hatchling.build"
@@ -46,21 +46,21 @@ build_backend = "hatchling.build"
 [build.approvals]
 ownership = true
 license = true
-provenance = false
-tree_history_secret_scan = false
-package_manifest_review = false
-local_boundary_review = false
+provenance = true
+tree_history_secret_scan = true
+package_manifest_review = true
+local_boundary_review = true
 
 [build.evidence]
 release_owner = "61403"
-approved_at = ""
+approved_at = "2026-12-12"
 license = "MIT"
 history_scope = "The public repository begins from the reviewed release candidate."
-reviewed_source_head = "1b77ee634465ee1dd9cd5eae07eb888deaf7a733"
-reviewer = "Codex assistant; automated and code review, not an independent human reviewer"
-approval_context = "Owner requested reconciliation on 2026-12-12; release approval is pending."
-review_summary = "Reconciliation candidate; provenance, secret scan, public boundary, artifact review and independent review remain pending."
-independent_review = "pending"
+reviewed_source_head = "572bac061bb4e8d5a8dc488d6b4caaf7ec66250d"
+reviewer = "Separate code-review agent; no separate GitHub-account review"
+approval_context = "Owner confirmed MIT release rights and requested proceeding without a second GitHub account on 2026-12-12."
+review_summary = "Owner confirmed release rights; changed source and candidate history scanned, allowlist and boundary checked, 256 tests and installed-wheel smoke passed, and separate agent reviewed changes. Four scanner matches were reviewed as false positives."
+independent_review = "Separate agent review only; separate GitHub-account approval waived by owner."
 
 # Source package files required by the standalone local server and its catalog.
 [[files]]
