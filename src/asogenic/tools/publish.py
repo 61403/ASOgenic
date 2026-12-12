@@ -58,10 +58,14 @@ _FIELD_ATTR = {
 
 
 def _record_from_dict(data: dict[str, Any]) -> MetadataLocalization:
-    return MetadataLocalization(**{k: v for k, v in data.items() if k in _FIELD_ATTR.values() or k.endswith("_url")})
+    return MetadataLocalization(**{k: v for k, v in data.items() if k in _FIELD_ATTR.values() or k in _ALL_CONTENT_ATTRS})
 
 
-_ALL_CONTENT_ATTRS = sorted(set(_FIELD_ATTR.values()) | {"marketing_url", "support_url", "privacy_policy_url"})
+_ALL_CONTENT_ATTRS = sorted(set(_FIELD_ATTR.values()) | {"marketing_url", "support_url", "privacy_policy_url", "privacy_choices_url", "privacy_policy_text"})
+
+
+def _has_text(value: Any) -> bool:
+    return isinstance(value, str) and bool(value.strip())
 
 
 def _content_hash(content: MetadataLocalization, *, scope: PublishScope, fields: set[str] | None = None) -> str:
@@ -96,7 +100,7 @@ def diff_locale(*, generated: dict[str, Any], existing: dict[str, Any] | None) -
     generated_loc = _record_from_dict(generated)
     existing_loc = _record_from_dict(existing) if existing else MetadataLocalization()
 
-    all_attrs = set(_FIELD_ATTR.values()) | {"marketing_url", "support_url", "privacy_policy_url"}
+    all_attrs = set(_FIELD_ATTR.values()) | {"marketing_url", "support_url", "privacy_policy_url", "privacy_choices_url", "privacy_policy_text"}
     diff: dict[str, dict[str, str]] = {}
     for attr in all_attrs:
         before = getattr(existing_loc, attr)
@@ -126,10 +130,10 @@ def approve_locale(*, session_key: str, locale_id: str, content: dict[str, Any] 
     if content is not None:
         candidate = _record_from_dict(content)
     if patch is not None:
-        if not patch or set(patch) - set(_ALL_CONTENT_ATTRS) or any(not isinstance(v, str) or not v for v in patch.values()):
+        if not patch or set(patch) - set(_ALL_CONTENT_ATTRS) or any(not isinstance(v, str) or not v.strip() for v in patch.values()):
             raise validation_error("patch requires supported fields with non-empty string values", field_name="patch")
         candidate = replace(candidate, **patch)
-    if not candidate.name:
+    if not _has_text(candidate.name):
         raise asc_state_error(f"locale '{locale_id}' has an empty name — cannot approve", code="STATE_ERROR")
     over_limit = candidate.fields_over_limit
     if over_limit:
@@ -148,7 +152,7 @@ def approve_locale(*, session_key: str, locale_id: str, content: dict[str, Any] 
 
 
 def _write_with_isolation(
-    payload: dict[str, str], do_call: Any
+    payload: dict[str, str], do_call: Any, *, atomic: bool = False
 ) -> tuple[list[str], dict[str, str]]:
     """Try writing every field in `payload` in one call; if that fails, retry field-by-field so
     one invalid field (e.g. `whats_new` on a version that's never shipped, which ASC rejects
@@ -160,7 +164,9 @@ def _write_with_isolation(
     try:
         do_call(payload)
         return list(payload), {}
-    except Exception as exc:  # noqa: BLE001 - isolate per-field below, only escalate if every field fails
+    except Exception as exc:  # noqa: BLE001 - report failed or unverified writes without exposing internals
+        if atomic:
+            return [], {attr: _safe_error_message(exc) for attr in payload}
         succeeded: list[str] = []
         failed: dict[str, str] = {}
         for attr, value in payload.items():
@@ -177,7 +183,8 @@ def _write_with_isolation(
 
 
 def _publish_one_locale(
-    client: Any, resolved: Any, record: Any, *, scope: PublishScope, fields: set[str] | None = None
+    client: Any, resolved: Any, record: Any, *, scope: PublishScope, fields: set[str] | None = None,
+    atomic_fields: bool = False,
 ) -> list[dict[str, Any]]:
     """Publish one approved LocalizationRecord's non-empty, in-scope, in-limit fields.
     Returns per-field results; does not mutate record.state (the caller decides published vs
@@ -188,7 +195,15 @@ def _publish_one_locale(
     results: list[dict[str, Any]] = []
     if fields is not None:
         for attr in sorted(fields):
-            if not getattr(content, attr):
+            if not _has_text(getattr(content, attr)):
+                results.append({"locale": record.id, "field": attr, "result": "skipped",
+                                "error": "empty values cannot be published"})
+    else:
+        attrs = (set(_ALL_CONTENT_ATTRS) if limited_fields is None else
+                 {_FIELD_ATTR[field] for field in limited_fields} | {"privacy_policy_url", "privacy_choices_url", "privacy_policy_text", "support_url", "marketing_url"})
+        for attr in sorted(attrs):
+            value = getattr(content, attr)
+            if value is not None and value != "" and not _has_text(value):
                 results.append({"locale": record.id, "field": attr, "result": "skipped",
                                 "error": "empty values cannot be published"})
 
@@ -199,15 +214,16 @@ def _publish_one_locale(
         if (fields is not None and attr not in fields) or (limited_fields is not None and field not in limited_fields):
             continue
         value = getattr(content, attr)
-        if value:
+        if _has_text(value):
             app_level_payload[attr] = value
     # privacy_policy_url isn't a MetadataField (it's not AI-generated/translatable, and isn't
     # scope-limited), but it lives on the same appInfoLocalizations resource as name/subtitle —
     # this used to be read (fetch_source, diff_locale) but never actually written anywhere,
     # which left asogenic_get_release_readiness's own "privacy_policy_url is not set" blocker
     # permanently unfixable through any tool this server offers.
-    if content.privacy_policy_url and (fields is None or "privacy_policy_url" in fields):
-        app_level_payload["privacy_policy_url"] = content.privacy_policy_url
+    for attr in ("privacy_policy_url", "privacy_choices_url", "privacy_policy_text"):
+        if _has_text(getattr(content, attr)) and (fields is None or attr in fields):
+            app_level_payload[attr] = getattr(content, attr)
 
     if app_level_payload:
         had_app_info_id = record.app_info_localization_id is not None
@@ -232,7 +248,7 @@ def _publish_one_locale(
                 recovered_app_info["used"] = True
                 client.update_app_info_localization(record.app_info_localization_id, **payload)
 
-        succeeded, failed = _write_with_isolation(app_level_payload, _write_app_level)
+        succeeded, failed = _write_with_isolation(app_level_payload, _write_app_level, atomic=atomic_fields)
         method = "patched" if had_app_info_id or recovered_app_info["used"] else "posted"
         for attr in succeeded:
             results.append({"locale": record.id, "field": attr, "result": method})
@@ -253,7 +269,7 @@ def _publish_one_locale(
         if (fields is not None and attr not in fields) or (limited_fields is not None and field not in limited_fields):
             continue
         value = getattr(content, attr)
-        if not value:
+        if not _has_text(value):
             continue
         if field in version_required and not resolved.is_editable:
             results.append({"locale": record.id, "field": attr, "result": "skipped", "error": "version not editable"})
@@ -266,7 +282,7 @@ def _publish_one_locale(
         if fields is not None and attr not in fields:
             continue
         value = getattr(content, attr)
-        if not value:
+        if not _has_text(value):
             continue
         if resolved.version_id is None:
             results.append({"locale": record.id, "field": attr, "result": "skipped", "error": "no version exists"})
@@ -303,7 +319,7 @@ def _publish_one_locale(
                     recovered_version["used"] = True
                     client.update_app_store_version_localization(record.version_localization_id, **payload)
 
-            succeeded, failed = _write_with_isolation(version_payload, _write_version_level)
+            succeeded, failed = _write_with_isolation(version_payload, _write_version_level, atomic=atomic_fields)
             method = "patched" if had_version_loc_id or recovered_version["used"] else "posted"
             for attr in succeeded:
                 results.append({"locale": record.id, "field": attr, "result": method})
@@ -313,7 +329,9 @@ def _publish_one_locale(
     return results
 
 
-def publish(*, session_key: str, app_id: str, platform: str, locale_ids: list[str], scope: str = "all", fields: list[str] | None = None) -> dict[str, Any]:
+def publish(*, session_key: str, app_id: str, platform: str, locale_ids: list[str], scope: str = "all", fields: list[str] | None = None,
+            _expected_before: dict[str, dict[str, Any]] | None = None,
+            _preflight_only: bool = False, _atomic_fields: bool = False) -> dict[str, Any]:
     """POST/PATCH approved, non-empty, in-scope, in-limit fields for each named locale.
     Per docs/use-cases/05-publish.md: over-limit records are excluded before the request; a
     record is 'published' only once every non-empty field was actually written."""
@@ -340,7 +358,59 @@ def publish(*, session_key: str, app_id: str, platform: str, locale_ids: list[st
     if session_key != make_session_key(bundle_id=app_id, platform=platform, version_id=resolved.version_id):
         raise validation_error("session does not match the resolved app, platform and version", field_name="session_key")
 
+    # Check the effective full localization against fresh Apple data before the first write.
+    # Publishing a narrow patch must preserve omitted values, but it must not quietly leave a
+    # populated localization with required submission fields missing.
+    candidates = []
+    for locale_id in locale_ids:
+        record = session.get(locale_id)
+        if record is None or not record.is_approved:
+            continue
+        if record.approved_fields is not None and (
+            selected_fields is None or not selected_fields <= set(record.approved_fields)
+        ):
+            continue
+        over_limit = record.generated_content.fields_over_limit
+        in_scope = over_limit if publish_scope.limited_fields is None else over_limit & publish_scope.limited_fields
+        if selected_fields is not None:
+            in_scope = {field for field in in_scope if _FIELD_ATTR[field] in selected_fields}
+        if not in_scope:
+            candidates.append(record)
+    if candidates:
+        actual = client.fetch_all_localizations(resolved.app_info_id, resolved.version_id)
+        blockers = []
+        required = {"name", "description", "keywords", "support_url", "privacy_policy_url"}
+        for record in candidates:
+            apple = actual.get(record.id)
+            before = apple.to_metadata() if apple is not None else MetadataLocalization()
+            for attr, expected in (_expected_before or {}).get(record.id, {}).items():
+                observed = getattr(before, attr) if apple is not None else None
+                if observed != expected:
+                    blockers.append({"locale": record.id, "field": attr, "result": "blocked",
+                                     "before": observed, "proposed": getattr(record.generated_content, attr),
+                                     "error": "Apple baseline changed before write"})
+            for attr in sorted(required):
+                proposed = getattr(record.generated_content, attr)
+                field = next((key for key, value in _FIELD_ATTR.items() if value == attr), None)
+                selected = (selected_fields is None or attr in selected_fields) and (
+                    field is None or publish_scope.limited_fields is None or field in publish_scope.limited_fields
+                )
+                if attr in {"description", "keywords", "support_url"} and not resolved.is_editable:
+                    selected = False
+                after = proposed if selected and _has_text(proposed) else getattr(before, attr)
+                if not _has_text(after):
+                    blockers.append({"locale": record.id, "field": attr, "result": "blocked",
+                                     "before": getattr(before, attr), "proposed": proposed,
+                                     "error": "required localized field would be empty"})
+        if blockers:
+            return {"results": blockers, "published": False,
+                    "note": "Preflight failed; no localizations were written. Apple data may change after this check."}
+
+    if _preflight_only:
+        return {"preflight_passed": True, "published": False, "results": []}
+
     all_results: list[dict[str, Any]] = []
+    pending_verification: dict[str, tuple[Any, str, list[dict[str, Any]]]] = {}
     for locale_id in locale_ids:
         record = session.get(locale_id)
         if record is None:
@@ -381,16 +451,53 @@ def publish(*, session_key: str, app_id: str, platform: str, locale_ids: list[st
             )
             continue
 
-        field_results = _publish_one_locale(client, resolved, record, scope=publish_scope, fields=selected_fields)
+        field_results = _publish_one_locale(client, resolved, record, scope=publish_scope, fields=selected_fields,
+                                            atomic_fields=_atomic_fields)
         all_results.extend(field_results)
 
-        is_fully_published = field_results and all(r["result"] in ("posted", "patched") for r in field_results)
-        if is_fully_published:
+        if any(r["result"] in ("posted", "patched") for r in field_results):
+            pending_verification[locale_id] = (record, content_hash, field_results)
+
+    if not pending_verification:
+        return {"results": all_results, "published": False, "verification": []}
+    try:
+        after = client.fetch_all_localizations(resolved.app_info_id, resolved.version_id)
+    except Exception as exc:  # noqa: BLE001 - an Apple write may already have succeeded
+        return {"results": all_results, "published": False, "verification": [],
+                "verification_error": _safe_error_message(exc),
+                "note": "Apple writes may have succeeded but read-back failed; inspect Apple state before retrying."}
+    verification = []
+    for locale_id, (record, content_hash, field_results) in pending_verification.items():
+        saved = after.get(locale_id)
+        content = saved.to_metadata() if saved is not None else None
+        before_record = actual.get(locale_id)
+        before_content = before_record.to_metadata() if before_record is not None else None
+        readback_required = ("name", "description", "keywords", "support_url", "privacy_policy_url")
+        missing = [attr for attr in readback_required if content is None or not _has_text(getattr(content, attr))]
+        changes = []
+        for row in field_results:
+            field = row.get("field")
+            if row["result"] not in ("posted", "patched") or field is None:
+                continue
+            value = getattr(content, field) if content is not None else None
+            expected = getattr(record.generated_content, field)
+            changes.append({"field": field, "before": getattr(before_content, field) if before_content is not None else None,
+                            "proposed": expected, "after": value, "matched": value == expected})
+        verified = (not missing and bool(changes) and all(c["matched"] for c in changes)
+                    and all(r["result"] in ("posted", "patched") for r in field_results))
+        verification.append({"locale": locale_id, "ready": verified, "missing_required_fields": missing,
+                             "changes": changes})
+        if verified:
             record.state = LocaleState.PUBLISHED
+            record.existing_content = content
             session.mark_published(locale_id, content_hash)
             context.SESSION_STORE.flush(session_key)
-
-    return {"results": all_results}
+    change_set_id = hashlib.sha256(json.dumps({"app_id": app_id, "platform": platform, "verification": verification},
+                                              sort_keys=True, separators=(",", ":")).encode()).hexdigest()
+    return {"results": all_results, "change_set_id": change_set_id, "published": bool(verification) and all(v["ready"] for v in verification)
+            and all(r["result"] in ("posted", "patched") for r in all_results),
+            "verification": verification,
+            "note": "Read-back checks required fields and written values; it does not guarantee Apple submission or atomic writes. The change-set ID is a content fingerprint, not a retained snapshot."}
 
 
 def verify_published(
@@ -423,7 +530,7 @@ def verify_published(
                                 "error": "field is outside the approved patch"})
                 continue
             expected = getattr(record.generated_content, field)
-            is_app_info = field in {"name", "subtitle", "privacy_policy_url"}
+            is_app_info = field in {"name", "subtitle", "privacy_policy_url", "privacy_choices_url", "privacy_policy_text"}
             resource_id = (actual.app_info_localization_id if is_app_info else actual.version_localization_id) if actual is not None else None
             if resource_id is None:
                 results.append({"locale": locale, "field": field, "expected": expected, "actual": None,
@@ -465,7 +572,7 @@ def plan_publish(
             before = getattr(saved, field) if saved is not None else None
             reason = None
             field_type = field_types.get(field)
-            if not proposed:
+            if not _has_text(proposed):
                 reason = "empty values cannot be published"
             elif field_type is not None and measured_length(field_type, proposed) > FIELD_LIMITS[field_type].limit:
                 reason = "field exceeds its limit"

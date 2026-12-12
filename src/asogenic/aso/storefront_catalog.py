@@ -30,7 +30,9 @@ class KeywordFieldStyle(enum.Enum):
 
     @property
     def max_term_characters(self) -> int:
-        return 6 if self is KeywordFieldStyle.CJK_PHRASES else 25
+        # Complete CJK search phrases can exceed six characters; the separate 100-byte
+        # field budget still constrains the actual output.
+        return 25
 
 
 @dataclass(frozen=True)

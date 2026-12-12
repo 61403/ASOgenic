@@ -3,4 +3,4 @@
 No AI capability lives here — see docs/mcp-server.md for the governing principle.
 """
 
-__version__ = "1.5.6"
+__version__ = "2.0.0"

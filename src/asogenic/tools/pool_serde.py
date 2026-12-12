@@ -82,6 +82,7 @@ def pool_to_dict(pool: KeywordPool) -> dict[str, Any]:
         "research_provenance": {
             "market": pool.country_code or None,
             "researched_at": pool.researched_at.isoformat(),
+            "query_history": pool.research_details or None,
             "popularity": {"source": "asogenic_estimate", "scale": "0-100",
                            "method": "autocomplete position and prefix plus competitor frequency; brand estimates may use ratings",
                            "note": "Not Apple Ads Search Popularity or a search-volume count."},
@@ -95,20 +96,23 @@ def pool_to_dict(pool: KeywordPool) -> dict[str, Any]:
 
 
 def pool_from_dict(data: dict[str, Any]) -> KeywordPool:
+    provenance = data.get("research_provenance") or {}
+    researched_at = data.get("researched_at") or provenance.get("researched_at")
     return KeywordPool(
         locale_id=data["locale_id"],
-        country_code=data.get("country_code", ""),
+        country_code=data.get("country_code") or provenance.get("market") or "",
         terms=[term_from_dict(t) for t in data.get("terms", [])],
         grounding=GroundingExpectation(data["grounding"]),
         keyword_style=KeywordFieldStyle(data["keyword_style"]),
         category_name=data.get("category_name"),
         top_apps=[ranked_app_from_dict(a) for a in data.get("top_apps", [])],
         researched_at=(
-            datetime.fromisoformat(data["researched_at"])
-            if "researched_at" in data
+            datetime.fromisoformat(researched_at)
+            if researched_at
             else datetime.min.replace(tzinfo=UTC)
         ),
         pool_version=data.get("pool_version", CURRENT_POOL_VERSION),
+        research_details=provenance.get("query_history") or {},
     )
 
 
@@ -131,6 +135,7 @@ def coverage_report_to_dict(report: CoverageReport) -> dict[str, Any]:
         "dropped": [dropped_term_to_dict(d) for d in report.dropped],
         "bytes_used": report.bytes_used,
         "grounding": effective_grounding.value,
+        "research_grounding": report.grounding.value,
         # Just the term string: this means "already covered by name/subtitle, don't re-add it" —
         # no scores needed since it's not a keyword-field candidate.
         "indexed_in_name_or_subtitle": [t.term for t in report.indexed_in_name_or_subtitle],

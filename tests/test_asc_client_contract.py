@@ -95,3 +95,16 @@ def test_unauthorized_response_invalidates_cached_token() -> None:
 
     assert raised.value.code == "ASC_AUTH_FAILED"
     assert token_cache.invalidated is True
+
+
+def test_platform_resolution_does_not_treat_included_versions_as_exhaustive(monkeypatch):
+    from types import SimpleNamespace
+    from asogenic.services.asc_client import ASCClient
+
+    client = object.__new__(ASCClient)
+    monkeypatch.setattr(client, "find_app_by_bundle_id", lambda _: SimpleNamespace(
+        id="app", platforms=["IOS"], primary_locale="en-US"))
+    monkeypatch.setattr(client, "resolve_app_info", lambda _: ("info", None))
+    monkeypatch.setattr(client, "resolve_app_store_version", lambda _, platform: ("mac-version", True, "PREPARE_FOR_SUBMISSION"))
+    result = client.resolve_app("com.example.app", platform="MAC_OS")
+    assert result.version_id == "mac-version"

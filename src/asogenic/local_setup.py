@@ -17,6 +17,7 @@ import urllib.error
 import urllib.parse
 import urllib.request
 from pathlib import Path
+from typing import Any
 
 _KEYS = ("ASC_KEY_ID", "ASC_ISSUER_ID", "ASC_P8_PATH")
 _RELEASE_URL = "https://api.github.com/repos/61403/ASOgenic/releases/latest"
@@ -27,7 +28,7 @@ _UPDATE_GUARD = "ASOGENIC_UPDATE_CHILD"
 
 def _stable_version(value: str) -> tuple[int, int, int] | None:
     match = re.fullmatch(r"v?(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)", value)
-    return tuple(map(int, match.groups())) if match else None
+    return (int(match.group(1)), int(match.group(2)), int(match.group(3))) if match else None
 
 
 def _latest_release_tag() -> str | None:
@@ -173,7 +174,7 @@ def prepare_credentials() -> bool:
     return True
 
 
-def server_entry() -> dict[str, object]:
+def server_entry() -> dict[str, Any]:
     return {"command": sys.executable, "args": ["-m", "asogenic.local_setup", "serve"]}
 
 
@@ -259,10 +260,10 @@ def setup_client(client: str) -> int:
             return 0
         args = ([cli, "mcp", "add", "asogenic-local", "--"] if client == "codex" else
                 [cli, "mcp", "add", "--transport", "stdio", "--scope", "user", "asogenic-local", "--"])
-        result = subprocess.run([*args, entry["command"], *entry["args"]], check=False)
-        if result.returncode:
+        completed = subprocess.run([*args, entry["command"], *entry["args"]], check=False)
+        if completed.returncode:
             print("Registration failed; check the client CLI output above.", file=sys.stderr)
-            return result.returncode
+            return completed.returncode
     else:
         path = config_path(client)
         # Copilot native user configuration accepts the portable stdio format.

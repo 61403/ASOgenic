@@ -23,9 +23,14 @@ from asogenic.aso import (
     metadata_assembler,
 )
 from asogenic.aso.keyword_field_editor import Inserted
-from asogenic.aso.storefront_catalog import KeywordFieldStyle
+from asogenic.aso.listing_tokenizer import normalise
+from asogenic.aso.storefront_catalog import (
+    GroundingExpectation,
+    KeywordFieldStyle,
+    grounding_for_locale,
+)
 from asogenic.errors import validation_error
-from asogenic.models.locales import is_valid_locale
+from asogenic.models.locales import APP_STORE_LOCALES, LOCALE_ALIASES, is_valid_locale
 from asogenic.models.metadata import MetadataLocalization
 from asogenic.release import info as release_info
 from asogenic.tools.field_spec import BARRED_CONTENT_RULES
@@ -42,7 +47,7 @@ _GENERIC_SEEDS = {"doctor", "reports", "tracker", "free", "app", "apps", "tool",
 _PLATFORM_SEEDS = {"app store", "ios", "iphone", "ipad", "apple", "aso", "appstore"}
 _FEATURE_JARGON = {"metadata", "localization", "keywords", "screenshot", "api", "mcp"}
 _NON_LATIN_GENERIC_SEEDS = {
-    "ゲーム", "無料", "アプリ", "앱", "무료", "게임", "تطبيق", "مجاني", "لعبة",
+    "ゲーム", "無料", "アプリ", "앱", "무료", "게임", "تطبيق", "مجاني", "لعبة", "صحة",
 }
 _HEALTH_PATTERNS = {"diagnos", "symptom", "medical", "clinical", "doctor", "therapy", "treatment", "medication", "medicine", "glp-1", "glp1", "weight loss", "lose weight", "health", "wellness", "kymlo", "vona"}
 
@@ -64,6 +69,19 @@ def _validate_target_genre_id(target_genre_id: int | None) -> None:
         raise validation_error(
             f"unsupported target_genre_id '{target_genre_id}'; expected an App Store genre ID from 6000 through 6026",
             field_name="target_genre_id",
+        )
+
+
+def _validate_research_locale(locale: str, field_name: str) -> None:
+    if not is_valid_locale(locale):
+        supported = [item.id for item in APP_STORE_LOCALES]
+        aliases = ", ".join(f"{alias} -> {canonical}" for alias, canonical in LOCALE_ALIASES.items())
+        raise validation_error(
+            f"unknown locale '{locale}'; supported locale IDs: {', '.join(supported)}. "
+            f"Accepted aliases: {aliases}.",
+            field_name=field_name,
+            detail={"supported_locales": supported,
+                    "accepted_aliases": dict(LOCALE_ALIASES)},
         )
 
 
@@ -137,12 +155,7 @@ async def research_keywords(
     allow_generic_seeds: bool = False,
     force_refresh: bool = False,
 ) -> dict[str, Any]:
-    if not is_valid_locale(locale):
-        raise validation_error(
-            f"unknown locale '{locale}'; use an App Store Connect locale id (for example 'ja' or 'ko'); "
-            "common BCP-47 aliases ja-JP and ko-KR are accepted",
-            field_name="locale",
-        )
+    _validate_research_locale(locale, "locale")
     _validate_target_genre_id(target_genre_id)
     _validate_seed_count(seeds)
     _require_seeds(seeds)
@@ -179,9 +192,9 @@ async def research_keywords(
         target_genre_id=effective_target_genre_id,
         known_brand_names=_known_brand_names(brand_name, excluded_brand_terms),
     )
-    _without_excluded_brands(pool, excluded_brand_terms)
     if pool.has_evidence:
-        context.POOL_CACHE.save(pool, bundle_id=bundle_id, request_fingerprint=request_fingerprint)
+        context.POOL_CACHE.save(deepcopy(pool), bundle_id=bundle_id, request_fingerprint=request_fingerprint)
+    _without_excluded_brands(pool, excluded_brand_terms)
     result = _research_observability(pool_to_dict(pool), request_fingerprint, seed_fingerprint, False, warnings, rejected_inputs, effective_target_genre_id, accepted_seeds)
     diagnostics = service.last_diagnostics
     failure_counts = diagnostics.failure_counts if diagnostics is not None else {}
@@ -225,12 +238,13 @@ async def complete_local_research(*, plan: dict[str, Any], evidence: dict[str, A
         known_brand_names=_known_brand_names(request["brand_name"], request["excluded_brand_terms"]),
         evidence=evidence, date_provider=lambda: datetime.now(UTC),
     )
-    _without_excluded_brands(pool, request["excluded_brand_terms"])
+    pool.research_details["evidence_origin"] = "client_collected"
     if pool.has_evidence:
         context.POOL_CACHE.save(
-            pool, bundle_id=request["bundle_id"],
+            deepcopy(pool), bundle_id=request["bundle_id"],
             request_fingerprint=request["request_fingerprint"],
         )
+    _without_excluded_brands(pool, request["excluded_brand_terms"])
     seed_fingerprint = _fingerprint(sorted({s.casefold() for s in request["accepted_seeds"]}))
     result = _research_observability(
         pool_to_dict(pool), request["request_fingerprint"], seed_fingerprint,
@@ -246,25 +260,51 @@ def _research_observability(result: dict[str, Any], request_fingerprint: str, se
                             target_genre_id: int | None, accepted_seeds: list[str] | None = None) -> dict[str, Any]:
     pool = result.get("pool", result)
     terms = pool.get("terms", [])
+    if grounding_for_locale(pool.get("locale_id", "")) is GroundingExpectation.NONE:
+        warnings = [*warnings, {
+            "code": "locale_research_unsupported",
+            "reason": "Research is not currently supported for this locale; the fallback keyword style does not indicate script or tokenizer support. Use another supported research workflow and review localized terms manually.",
+        }]
     evidence = [t for t in terms if t.get("sources") and any(s in {"autocomplete", "competitor", "sourceLocale"} for s in t["sources"])]
-    seed_evidence = [t for t in terms if "seed" in t.get("sources", [])]
-    seed_keys = {re.sub(r"[^\w]+", " ", seed.casefold()).strip() for seed in (accepted_seeds or [])}
+    possible_titles = []
+    for term in terms:
+        sources = term.get("sources", [])
+        term["discovery_roles"] = [role for source, role in (("seed", "seed_input"), ("autocomplete", "autocomplete_candidate"),
+                                                            ("competitor", "competitor_title")) if source in sources]
+        term["new_relative_to_prior_research"] = None
+        value = term.get("term", "")
+        if (isinstance(value, str) and "autocomplete" in term.get("sources", [])
+                and re.search(r"\S\s*(?::|\s[-–—]\s)\s*\S", value)):
+            term["possible_app_title"] = True
+            possible_titles.append(value)
+    if possible_titles:
+        warnings = [*warnings, {"code": "possible_app_titles",
+                                "reason": "Some autocomplete phrases resemble app titles; check brand identity and exclusions before publishing."}]
+    seed_evidence = [
+        t for t in terms if "seed" in t.get("sources", [])
+        and any(source in {"autocomplete", "competitor", "sourceLocale"} for source in t.get("sources", []))
+        and (t.get("popularity") or 0) > 0 and (t.get("relevance") or 0) > 0
+    ]
+    seed_keys = {key for seed in (accepted_seeds or []) if (key := re.sub(r"[^\w]+", " ", seed.casefold()).strip())}
+    evidence_keys = {
+        key for term in seed_evidence
+        if (key := re.sub(r"[^\w]+", " ", str(term.get("term", "")).casefold()).strip())
+    }
     covered_seed_keys = {
         seed
         for seed in seed_keys
         if any(
-            seed == re.sub(r"[^\w]+", " ", str(term.get("term", "")).casefold()).strip()
-            or seed in re.sub(r"[^\w]+", " ", str(term.get("term", "")).casefold()).strip()
-            or re.sub(r"[^\w]+", " ", str(term.get("term", "")).casefold()).strip() in seed
-            for term in seed_evidence
+            seed == key or seed in key or key in seed
+            for key in evidence_keys
         )
     }
     category_evidence_status = "matched" if pool.get("category_name") else "no_matching_evidence"
-    if target_genre_id is None and category_evidence_status == "matched":
-        category_evidence_status = "resolved_from_market"
+    if target_genre_id is None:
+        if category_evidence_status == "matched":
+            category_evidence_status = "resolved_from_market"
         warnings = [*warnings, {
             "code": "target_genre_unresolved",
-            "reason": "no target genre was supplied and the app has no public listing to resolve one; category evidence is market-derived and should not be treated as authoritative",
+            "reason": "no target genre was supplied or resolved; any category evidence is market-derived and should not be treated as authoritative",
         }]
     if target_genre_id is not None and category_evidence_status == "no_matching_evidence":
         warnings = [*warnings, {
@@ -276,6 +316,14 @@ def _research_observability(result: dict[str, Any], request_fingerprint: str, se
             "code": "no_usable_localized_terms",
             "reason": "market/category context was found, but no usable localized keyword terms were produced for the requested seeds",
         }]
+    locale = str(pool.get("locale_id") or "")
+    non_english_competitor_evidence = bool(
+        terms and not (locale == "en" or locale.startswith("en-")) and
+        any("competitor" in term.get("sources", []) for term in terms)
+    )
+    if non_english_competitor_evidence:
+        warnings = [*warnings, {"code": "competitor_language_unverified",
+                                "reason": "Competitor terms may be in another language; locale and app category do not verify term language. Review localized relevance before publishing."}]
     if terms and pool.get("grounding") == "none":
         warnings = [*warnings, {
             "code": "no_grounding",
@@ -301,6 +349,18 @@ def _research_observability(result: dict[str, Any], request_fingerprint: str, se
             "code": "partial_seed_coverage",
             "reason": f"only {len(covered_seed_keys)} of {len(seed_keys)} accepted seeds produced localized evidence",
         }]
+    provenance = pool.get("research_provenance")
+    if isinstance(provenance, dict):
+        provenance.update({
+            "locale": pool.get("locale_id"), "seed_inputs": list(accepted_seeds or []),
+            "cache_hit": cache_hit,
+            "candidate_sources": "Each term lists seed, autocomplete, competitor, or other observed sources.",
+            "novelty": "Unknown: no prior research history or recommendation input was compared.",
+            "coverage_gap": "Language is unverified; inspect warnings and seed coverage before using this market.",
+            "market_coverage": [{"locale": pool.get("locale_id"), "market": provenance.get("market"),
+                                 "grounding": pool.get("grounding"),
+                                 "seed_coverage": len(covered_seed_keys) / len(seed_keys) if seed_keys else 0.0}],
+        })
     report = result.get("report")
     if isinstance(report, dict) and not result.get("keywords"):
         warnings = [*warnings, {
@@ -312,8 +372,27 @@ def _research_observability(result: dict[str, Any], request_fingerprint: str, se
                 "code": "all_candidates_rejected",
                 "reason": "researched terms were available but all candidates were rejected during publish-field assembly; inspect report.dropped for the applicable style, duplicate, or relevance reasons",
             })
+    if isinstance(report, dict) and result.get("keywords"):
+        selected = report.get("covered") or []
+        if selected and not any("seed" in term.get("sources", []) for term in selected):
+            warnings = [*warnings, {
+                "code": "no_seed_terms_selected",
+                "reason": "No selected keyword is seed-derived; review competitor or autocomplete fallback against the app intent before publishing.",
+            }]
+        if selected and all("competitor" in term.get("sources", []) and
+                            not any(source in {"seed", "autocomplete"} for source in term.get("sources", []))
+                            for term in selected):
+            warnings = [*warnings, {
+                "code": "competitor_only_output",
+                "reason": "Every selected keyword is competitor-derived; review the field against the app intent before publishing.",
+            }]
     grounding = pool.get("grounding")
-    category_confidence = 1.0 if pool.get("category_name") and grounding == "full" else 0.5 if pool.get("category_name") else 0.0
+    category_confidence = (
+        1.0 if target_genre_id is not None and pool.get("category_name") and grounding == "full"
+        else 0.5 if pool.get("category_name") else 0.0
+    )
+    selected_brands = [t["term"] for t in terms if t.get("is_brand_term")]
+    ranked_brand_keys = {normalise(app.get("brand") or "") for app in pool.get("top_apps", [])}
     result.update({
         **release_info(),
         "request_fingerprint": request_fingerprint, "seed_fingerprint": seed_fingerprint,
@@ -321,16 +400,29 @@ def _research_observability(result: dict[str, Any], request_fingerprint: str, se
         "applied_target_genre_id": target_genre_id,
         "category_evidence_status": category_evidence_status,
         "category_confidence": category_confidence,
-        "locale_coverage": 1.0 if pool.get("locale_id") else 0.0,
+        "category_confidence_explanation": "Category evidence only; it does not verify language or keyword intent.",
+        "research_confidence": "unverified" if non_english_competitor_evidence else "not_assessed",
+        # A requested locale ID is not evidence that returned terms are in that language.
+        # Without independent language verification, a nonempty pool's coverage is unknown.
+        "locale_coverage": 0.0 if not terms else None,
+        "locale_coverage_explanation": (
+            "No keyword terms were returned for the requested locale." if not terms else
+            "Language coverage is unverified; the storefront or locale ID alone does not prove term language."
+        ),
         "seed_coverage": len(covered_seed_keys) / len(seed_keys) if seed_keys else 0.0,
         "warnings": warnings, "rejected_inputs": rejected_inputs,
-        "selected_brand_terms": [t["term"] for t in terms if t.get("is_brand_term")],
+        "selected_brand_terms": selected_brands,
+        "brand_candidate_coverage": [
+            {"term": term, "status": "ranked_app_available" if normalise(term) in ranked_brand_keys
+             else "not_in_top_apps"}
+            for term in selected_brands
+        ],
         "grounding_explanation": ["market evidence present"] if evidence and pool.get("grounding") != "none" else [],
     })
     return result
 
 
-def _without_excluded_brands(pool: Any, excluded_brand_terms: list[str] | None) -> None:
+def _without_excluded_brands(pool: Any, excluded_brand_terms: list[str] | None) -> list[str]:
     excluded = {re.sub(r"[^\w]+", " ", value.casefold()).strip() for value in (excluded_brand_terms or [])}
     excluded_parts = {
         part
@@ -338,21 +430,31 @@ def _without_excluded_brands(pool: Any, excluded_brand_terms: list[str] | None) 
         for part in value.split()
         if part
     }
-    if excluded:
-        pool.terms[:] = [
-            t for t in pool.terms
-            if re.sub(r"[^\w]+", " ", t.term.casefold()).strip() not in excluded
-            and re.sub(r"[^\w]+", " ", t.term.casefold()).strip() not in excluded_parts
-        ]
+    removed: list[str] = []
+    kept = []
+    for term in pool.terms:
+        key = re.sub(r"[^\w]+", " ", term.term.casefold()).strip()
+        if key in excluded or bool(set(key.split()) & excluded_parts):
+            removed.append(term.term)
+        else:
+            kept.append(term)
+    pool.terms[:] = kept
+    return removed
 
 
 async def resolve_genre(*, bundle_id: str) -> dict[str, Any]:
     service = context.get_research_service()
-    genre_id = await service.resolve_genre_id(bundle_id=bundle_id)
+    genre_id, status = await service.resolve_genre_info(bundle_id=bundle_id)
     if genre_id is None:
+        explanation = {
+            "listing_not_found": "No public listing was found in the US storefront; the app may be unpublished or unavailable there.",
+            "genre_not_provided": "The public listing did not provide a primary genre ID.",
+            "lookup_failed": "The public listing lookup failed; retry before concluding the app is unpublished.",
+        }[status]
         return {
             "genre_id": None,
-            "warning": "No public App Store listing was found; genre resolution only works for shipped apps and cannot distinguish an unpublished app from an unknown genre.",
+            "status": status,
+            "warning": explanation + " Supply a known genre ID for research if available.",
         }
     return {"genre_id": genre_id}
 
@@ -368,8 +470,14 @@ def assemble_locale(
     category_name: str | None = None,
     brand_name: str | None = None,
     excluded_brand_terms: list[str] | None = None,
+    required_markets: list[str] | None = None,
 ) -> dict[str, Any]:
     verified_pool = pool_signing.verify(pool)
+    if required_markets:
+        market = (verified_pool.get("research_provenance") or {}).get("market")
+        missing = sorted({item.upper() for item in required_markets} - ({str(market).upper()} if market else set()))
+        if missing or verified_pool.get("grounding") == "none":
+            raise validation_error("required markets lack grounded research in this signed pool: " + ", ".join(missing or required_markets), field_name="required_markets")
     pool_obj = pool_from_dict(verified_pool)
     identity = metadata_assembler.assemble_identity(
         pool=pool_obj,
@@ -393,6 +501,11 @@ def assemble_locale(
         "report": coverage_report_to_dict(report),
     }
     warnings = list(verified_pool.get("warnings", []))
+    if not keywords:
+        warnings.append({
+            "code": "empty_keyword_field",
+            "reason": "No keyword field was assembled; inspect the coverage report and research warnings for terms already covered or rejected candidates.",
+        })
     if not keywords and pool_obj.grounding.value == "none":
         warnings.append({
             "code": "no_grounding",
@@ -403,13 +516,27 @@ def assemble_locale(
     return result
 
 
-def list_brand_candidates(*, pool: dict[str, Any]) -> list[dict[str, Any]]:
+def list_brand_candidates(*, pool: dict[str, Any], include_status: bool = False) -> list[dict[str, Any]] | dict[str, Any]:
     """The pool's top-ranked apps whose brand became a keyword term — the practical
     "brand-candidate" list once research has already run (KeywordPool only persists the
     top-20 ranked apps, not TopAppRanking's full 60-deep brand-candidate list)."""
     pool_obj = pool_from_dict(pool_signing.verify(pool))
-    brand_terms = {t.term for t in pool_obj.terms if t.is_brand_term}
-    return [ranked_app_to_dict(app) for app in pool_obj.top_apps if app.brand in brand_terms]
+    terms: dict[str, str] = {}
+    for term in pool_obj.terms:
+        key = normalise(term.term)
+        if term.is_brand_term and key:
+            terms.setdefault(key, term.term)
+    candidates = [ranked_app_to_dict(app) for app in pool_obj.top_apps
+                  if app.brand and normalise(app.brand) in terms]
+    if not include_status:
+        return candidates
+    returned_keys = {normalise(app["brand"]) for app in candidates}
+    coverage = [{"term": term, "status": "ranked_app_available" if key in returned_keys else "not_in_top_apps"}
+                for key, term in terms.items()]
+    return {"candidates": candidates, "selected_terms": coverage, "total_selected": len(terms),
+            "returned_count": len(candidates), "unmatched_count": sum(key not in returned_keys for key in terms),
+            "complete": all(key in returned_keys for key in terms),
+            "note": "Only retained top apps are returned; a missing match does not establish that the term is not a brand."}
 
 
 def edit_keyword_field(
@@ -471,15 +598,10 @@ async def optimize_source_search(
     results into the pool. 4-12 well-chosen phrases beat 25 loose ones. Read `current`
     (name/subtitle/description) and the app's actual purpose to choose them; the current
     listing wording is a starting point, not a seed list."""
-    if not is_valid_locale(source_locale):
-        raise validation_error(
-            f"unknown locale '{source_locale}'; use an App Store Connect locale id (for example 'ja' or 'ko'); "
-            "common BCP-47 aliases ja-JP and ko-KR are accepted",
-            field_name="source_locale",
-        )
+    _validate_research_locale(source_locale, "source_locale")
     _known_fields = {
         "name", "subtitle", "keywords", "promotional_text", "description", "whats_new",
-        "marketing_url", "support_url", "privacy_policy_url",
+        "marketing_url", "support_url", "privacy_policy_url", "privacy_choices_url", "privacy_policy_text",
     }
     current_content = MetadataLocalization(**{k: v for k, v in current.items() if k in _known_fields})
 
@@ -510,10 +632,9 @@ async def optimize_source_search(
             target_genre_id=effective_target_genre_id,
             known_brand_names=_known_brand_names(brand_name, excluded_brand_terms),
         )
-        _without_excluded_brands(pool_obj, excluded_brand_terms)
         if pool_obj.has_evidence:
-            context.POOL_CACHE.save(pool_obj, bundle_id=bundle_id, request_fingerprint=request_fingerprint)
-    _without_excluded_brands(pool_obj, excluded_brand_terms)
+            context.POOL_CACHE.save(deepcopy(pool_obj), bundle_id=bundle_id, request_fingerprint=request_fingerprint)
+    excluded = _without_excluded_brands(pool_obj, excluded_brand_terms)
 
     identity = metadata_assembler.assemble_identity(
         pool=pool_obj,
@@ -546,6 +667,7 @@ async def optimize_source_search(
         "report": coverage_report_to_dict(report),
         "pool": pool_to_dict(pool_obj),
     }
+    result["report"]["dropped"].extend({"term": term, "reason": "brandTermExcluded"} for term in excluded)
     result = _research_observability(result, request_fingerprint, seed_fingerprint, cached is not None, warnings, rejected_inputs, effective_target_genre_id, accepted_seeds)
     result["pool"].update({
         "request_fingerprint": request_fingerprint,

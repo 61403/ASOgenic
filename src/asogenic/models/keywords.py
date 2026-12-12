@@ -5,6 +5,7 @@ from __future__ import annotations
 import enum
 from dataclasses import dataclass, field
 from datetime import datetime
+from typing import Any
 
 from asogenic.aso.keyword_scoring import competition_multiplier
 from asogenic.aso.storefront_catalog import GroundingExpectation, KeywordFieldStyle
@@ -43,6 +44,11 @@ class KeywordDropReason(enum.Enum):
     LOW_RELEVANCE = "lowRelevance"
     BRAND_TERM_EXCLUDED = "brandTermExcluded"
     UNVERIFIED = "unverified"
+    NO_GROUNDING = "noGrounding"
+    UNVERIFIED_PHRASE = "unverifiedPhrase"
+    NO_SEED_OVERLAP = "noSeedOverlap"
+    COMPETITOR_ONLY = "competitorOnly"
+    REDUNDANT_PHRASE = "redundantPhrase"
     PLATFORM_TERM = "platformTerm"
 
 
@@ -100,6 +106,7 @@ class KeywordPool:
     top_apps: list[RankedApp]
     researched_at: datetime
     pool_version: int = CURRENT_POOL_VERSION
+    research_details: dict[str, Any] = field(default_factory=dict)
 
     @property
     def has_evidence(self) -> bool:
