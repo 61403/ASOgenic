@@ -13,9 +13,10 @@ import hashlib
 import os
 import re
 import urllib.request
+from contextlib import AbstractContextManager
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, BinaryIO
+from typing import Any, BinaryIO, cast
 from urllib.parse import urlsplit
 
 from asogenic import context
@@ -24,12 +25,12 @@ from asogenic.errors import ASOgenicError, asc_state_error, validation_error
 PNG_SIGNATURE = b"\x89PNG\r\n\x1a\n"
 
 
-def open_staged_media(upload_id: str):
+def open_staged_media(upload_id: str) -> AbstractContextManager[tuple[BinarySource, str]]:
     """Resolve a staged source through an optional runtime adapter."""
     opener = getattr(context.get_runtime(), "open_staged_media", None)
     if not callable(opener):
         raise validation_error("staged uploads are unavailable in this runtime; provide a local path or Base64", field_name="staged_upload_id")
-    return opener(upload_id)
+    return cast(AbstractContextManager[tuple[BinarySource, str]], opener(upload_id))
 
 
 @dataclass(frozen=True)

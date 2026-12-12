@@ -472,8 +472,8 @@ def publish(*, session_key: str, app_id: str, platform: str, locale_ids: list[st
         content = saved.to_metadata() if saved is not None else None
         before_record = actual.get(locale_id)
         before_content = before_record.to_metadata() if before_record is not None else None
-        required = ("name", "description", "keywords", "support_url", "privacy_policy_url")
-        missing = [attr for attr in required if content is None or not _has_text(getattr(content, attr))]
+        readback_required = ("name", "description", "keywords", "support_url", "privacy_policy_url")
+        missing = [attr for attr in readback_required if content is None or not _has_text(getattr(content, attr))]
         changes = []
         for row in field_results:
             field = row.get("field")

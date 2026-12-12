@@ -331,7 +331,7 @@ def fetch_source(*, app_id: str, platform: str, locale: str, _store_session: boo
     else:
         needs_new_version = list(version_required)
 
-    next_guidance = {
+    next_guidance: dict[str, Any] = {
         "version_state": resolved.version_state,
         "editable": resolved.is_editable,
         "publishable_now": publishable_now,
