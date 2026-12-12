@@ -279,7 +279,7 @@ def list_locales(*, app_id: str, platform: str) -> dict[str, Any]:
     client = context.get_asc_client()
     resolved = client.resolve_app(app_id, platform=platform)
     locale_ids = client.list_locales(resolved.app_info_id, resolved.version_id)
-    return {
+    result: dict[str, Any] = {
         "locales": [
             {
                 "locale": ids.locale,
@@ -292,6 +292,11 @@ def list_locales(*, app_id: str, platform: str) -> dict[str, Any]:
             for ids in locale_ids.values()
         ]
     }
+    if resolved.version_id is None:
+        result["warnings"] = [
+            "No App Store version was found for the requested platform. App-info localization IDs are shared across platforms and do not establish a platform-specific localization."
+        ]
+    return result
 
 
 def fetch_source(*, app_id: str, platform: str, locale: str) -> dict[str, Any]:
@@ -299,12 +304,9 @@ def fetch_source(*, app_id: str, platform: str, locale: str) -> dict[str, Any]:
     resolved = client.resolve_app(app_id, platform=platform)
     content_by_locale = client.fetch_all_localizations(resolved.app_info_id, resolved.version_id)
 
-    # The source locale is an app-level identity, not the locale requested for this
-    # fetch. Prefer Apple's conventional English source when present, otherwise use a
-    # stable populated locale so empty-locale fetches cannot redefine the source.
-    source_locale = "en-US" if "en-US" in content_by_locale else (
-        min(content_by_locale) if content_by_locale else locale
-    )
+    # Apple supplies the app's primary locale. Do not infer it from the requested locale,
+    # English, or sorting, as any of those can silently choose the wrong source.
+    source_locale = resolved.primary_locale
     source = content_by_locale.get(locale)
     content = source.to_metadata() if source is not None else None
     localization_ids = {
@@ -312,12 +314,13 @@ def fetch_source(*, app_id: str, platform: str, locale: str) -> dict[str, Any]:
         "version_localization_id": source.version_localization_id if source else None,
     }
 
-    populated_locales = sorted(loc for loc in content_by_locale if loc != source_locale)
+    populated = {loc for loc, value in content_by_locale.items() if not value.to_metadata().is_empty}
+    populated_locales = sorted(populated - {source_locale})
     all_locale_ids = {loc.id for loc in APP_STORE_LOCALES}
-    eligible_empty_locales = sorted(all_locale_ids - set(content_by_locale.keys()) - {source_locale})
+    eligible_empty_locales = sorted(all_locale_ids - populated - {source_locale})
 
     version_required = ["description", "keywords", "whats_new", "marketing_url", "support_url"]
-    always_publishable = ["name", "subtitle", "privacy_policy_url"]
+    always_publishable = ["name", "subtitle", "privacy_policy_url", "privacy_choices_url", "privacy_policy_text"]
     promo_publishable = resolved.version_id is not None
     publishable_now = list(always_publishable)
     if promo_publishable:
@@ -335,9 +338,16 @@ def fetch_source(*, app_id: str, platform: str, locale: str) -> dict[str, Any]:
         "needs_new_version": needs_new_version,
         "promo_text_publishable": promo_publishable,
         "source_locale": source_locale,
+        "target_locale": locale,
         "populated_locales": populated_locales,
         "eligible_empty_locales": eligible_empty_locales,
     }
+    if source_locale is None:
+        next_guidance["warnings"] = ["Apple did not return a primary locale; choose a source explicitly before generating localizations."]
+    if resolved.version_id is None:
+        next_guidance.setdefault("warnings", []).append(
+            "No App Store version was found for the requested platform; app-info localization fields and IDs are shared across platforms."
+        )
 
     display_name = next((loc.display_name for loc in APP_STORE_LOCALES if loc.id == locale), locale)
     session_key = make_session_key(bundle_id=app_id, platform=platform, version_id=resolved.version_id)

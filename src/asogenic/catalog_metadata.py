@@ -68,7 +68,8 @@ def register_metadata_catalog(server: FastMCP) -> None:
         - `localization_ids`: `{app_info_localization_id, version_localization_id}`, both nullable.
         - `next`: procedural guidance — `publishable_now` (fields you can write right now),
           `needs_new_version` (fields blocked until the version is editable), `editable`,
-          `version_state`, `promo_text_publishable`, `populated_locales`, `eligible_empty_locales`.
+          `version_state`, `promo_text_publishable`, Apple's `source_locale` (null if unknown),
+          requested `target_locale`, `populated_locales`, `eligible_empty_locales`, and warnings.
         - `session_key`: same value as asogenic_resolve_app for this app+platform; pass it to
           asogenic_approve_locale/asogenic_publish."""
         return auth_discovery.fetch_source(app_id=app_id, platform=platform, locale=locale)
@@ -164,14 +165,18 @@ def register_metadata_catalog(server: FastMCP) -> None:
     @server.tool(name="asogenic_publish_metadata_snapshot", annotations={"readOnlyHint": False, "destructiveHint": True})
     @log_tool_call("asogenic_publish_metadata_snapshot")
     def asogenic_publish_metadata_snapshot(
-        snapshot_id: str, session_key: str, confirm: bool, retention_days: int = 90
+        snapshot_id: str, session_key: str, confirm: bool, retention_days: int = 90,
+        allow_nonatomic: bool = False, allow_irreversible: bool = False,
     ) -> dict[str, Any]:
         """After explicit confirmation, compare the saved baseline and approved fields against
         current state and publish only if they match. Saves a pending record before writing and an
-        outcome/read-back receipt afterward. Writes are not atomic with Apple; concurrent edits and
-        interrupted requests require manual inspection. Check all per-field results and read-back."""
+        outcome/read-back receipt afterward. By default, rejects a locale that spans both Apple
+        resources; `allow_nonatomic=true` explicitly permits partial writes. Unrestorable prior
+        values require explicit `allow_irreversible=true`. Concurrent edits and interrupted
+        requests still require inspection; check every per-field result and read-back."""
         return snapshot_tools.publish_metadata_snapshot(
-            snapshot_id=snapshot_id, session_key=session_key, confirm=confirm, retention_days=retention_days
+            snapshot_id=snapshot_id, session_key=session_key, confirm=confirm, retention_days=retention_days,
+            allow_nonatomic=allow_nonatomic, allow_irreversible=allow_irreversible,
         )
 
     @server.tool(name="asogenic_plan_metadata_rollback", annotations=_READ_ONLY)
@@ -249,34 +254,27 @@ def register_metadata_catalog(server: FastMCP) -> None:
     @log_tool_call("asogenic_publish")
     def asogenic_publish(
         session_key: str, app_id: str, platform: str, locale_ids: list[str], scope: str = "all",
-        fields: list[str] | None = None,
+        fields: list[str] | None = None, dry_run: bool = False, retention_days: int = 90,
+        confirm_retention: bool = False, allow_nonatomic: bool = False, allow_irreversible: bool = False,
     ) -> dict[str, Any]:
-        """POST/PATCH approved records (asogenic_approve_locale first) to ASC, per-field
-        version-gated. Over-limit records are excluded before the request; a mixed batch still
-        publishes its good locales. A retry with the exact same approved content for a locale that
-        already published successfully is a safe no-op (short-circuits to `already_published`) — but
-        this is NOT declared idempotent, because a retry after the approved content changed, or after
-        a partial failure, performs a real new write rather than reliably repeating the prior one. If
-        a batch write fails partway (e.g. one field is invalid), the valid fields in the same batch
-        still get written — failures are isolated per field, not all-or-nothing.
+        """Publish approved App Store metadata with durable before/after audit records.
 
-        This is a direct App Store Connect write, not a transaction: ASOgenic does not retain a
-        durable pre-write snapshot and cannot automatically roll a locale back. Review the diff and
-        confirm the target content before calling this tool; fetch the current source again before
-        manually applying a corrective publish.
-
-        Returns `{"results": [{locale, field, result, error?}, ...]}` — one entry per field per
-        locale. `result` is one of `posted`, `patched`, `already_published`, `skipped`, or `failed`;
-        check every entry, not just whether the call raised, since a partial failure returns
-        normally with some entries `failed` and others `posted`/`patched`. `scope` (default `"all"`)
-        limits which fields get written in this call — see docs/interfaces for the valid values.
-        Alternatively, `fields` selects exact field names, including URLs; it cannot be combined
-        with a non-default scope. Empty values are not cleared."""
-        return publish_tools.publish(
-            session_key=session_key,
-            app_id=app_id,
-            platform=platform,
-            locale_ids=locale_ids,
-            scope=scope,
-            fields=fields,
+        `dry_run=true` previews exact fields without saving a snapshot or writing Apple data.
+        For a real call, ask the user to confirm snapshot retention and set `confirm_retention=true`.
+        The call retains encrypted, tenant-scoped baselines and receipts for `retention_days`
+        (1–365, default 90); local deployments use private local storage. The call captures all
+        baselines before writing, checks required fields, reads results back and returns receipt
+        IDs usable with asogenic_plan_metadata_rollback and asogenic_rollback_metadata_snapshot.
+        A locale spanning app-info and version fields is blocked by default; after user approval,
+        `allow_nonatomic=true` permits separate writes that can partially succeed. Writes are not
+        transactional with Apple, which provides no compare-and-swap; some changes, including new
+        localizations, may not be safely reversible. Those are blocked unless the user explicitly
+        accepts `allow_irreversible=true`. Inspect per-field outcomes and rollback eligibility.
+        `fields` selects exact non-empty fields and cannot be combined with a non-default scope.
+        """
+        return snapshot_tools.publish_with_audit(
+            session_key=session_key, app_id=app_id, platform=platform, locale_ids=locale_ids,
+            scope=scope, fields=fields, dry_run=dry_run, retention_days=retention_days,
+            confirm_retention=confirm_retention, allow_nonatomic=allow_nonatomic,
+            allow_irreversible=allow_irreversible,
         )

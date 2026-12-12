@@ -8,9 +8,13 @@ from asogenic.errors import asc_state_error, validation_error
 from asogenic.session import session_key as make_session_key
 from asogenic.tools.publish import _ALL_CONTENT_ATTRS
 
+_REQUIRED_FIELDS = {"name", "description", "keywords", "support_url", "privacy_policy_url"}
+
 _CLEAR_FIELDS = {
     "subtitle": ("appInfoLocalizations", "subtitle"),
     "privacy_policy_url": ("appInfoLocalizations", "privacyPolicyUrl"),
+    "privacy_choices_url": ("appInfoLocalizations", "privacyChoicesUrl"),
+    "privacy_policy_text": ("appInfoLocalizations", "privacyPolicyText"),
     "promotional_text": ("appStoreVersionLocalizations", "promotionalText"),
     "marketing_url": ("appStoreVersionLocalizations", "marketingUrl"),
 }
@@ -56,8 +60,9 @@ def capture_metadata_snapshot(
             "proposed": {field: getattr(record.generated_content, field) for field in fields},
         }
     data = {"kind": "metadata_baseline", "schema_version": 1, "app_id": app_id, "platform": platform,
-            "app_info_id": resolved.app_info_id, "version_id": resolved.version_id, "fields": fields,
-            "localizations": localizations}
+            "app_info_id": resolved.app_info_id, "version_id": resolved.version_id,
+            "version_state": resolved.version_state if isinstance(resolved.version_state, str) else None,
+            "fields": fields, "localizations": localizations}
     snapshot_id = context.get_snapshot_store().create(data, retention_days=retention_days)
     return {"snapshot_id": snapshot_id, "snapshot": data,
             "note": "Baseline only: no Apple write or outcome is recorded. Recheck Apple state immediately before writing."}
@@ -84,7 +89,8 @@ def purge_expired_metadata_snapshots() -> dict[str, Any]:
     return {"deleted": context.get_snapshot_store().purge_expired()}
 
 
-def publish_metadata_snapshot(*, snapshot_id: str, session_key: str, confirm: bool, retention_days: int = 90) -> dict[str, Any]:
+def publish_metadata_snapshot(*, snapshot_id: str, session_key: str, confirm: bool, retention_days: int = 90,
+                              allow_nonatomic: bool = False, allow_irreversible: bool = False) -> dict[str, Any]:
     """Publish an unchanged approved plan after comparing its saved baseline to Apple."""
     if not confirm:
         raise validation_error("explicit confirmation is required to publish", field_name="confirm")
@@ -99,6 +105,27 @@ def publish_metadata_snapshot(*, snapshot_id: str, session_key: str, confirm: bo
         raise asc_state_error("session not found", code="NOT_FOUND")
     app_id, platform = baseline["app_id"], baseline["platform"]
     fields, locales = baseline["fields"], baseline["localizations"]
+    app_info_fields = {"name", "subtitle", "privacy_policy_url", "privacy_choices_url", "privacy_policy_text"}
+    irreversible = []
+    for locale, captured in locales.items():
+        for field in fields:
+            if not captured["proposed"].get(field):
+                continue
+            resource_id = captured["app_info_localization_id"] if field in app_info_fields else captured["version_localization_id"]
+            before = captured["before"][field]
+            if resource_id is None or before is None or (before == "" and (field not in _CLEAR_FIELDS or field in _REQUIRED_FIELDS)):
+                irreversible.append({"locale": locale, "field": field, "before": before,
+                                     "reason": "prior value or newly created localization cannot be safely restored automatically"})
+    if irreversible and not allow_irreversible:
+        return {"snapshot_id": snapshot_id, "published": False, "requires_irreversible_override": True,
+                "conflicts": irreversible}
+    if not allow_nonatomic and any(
+        any(field in app_info_fields and captured["proposed"].get(field) for field in fields) and
+        any(field not in app_info_fields and captured["proposed"].get(field) for field in fields)
+        for captured in locales.values()
+    ):
+        return {"snapshot_id": snapshot_id, "published": False, "requires_nonatomic_override": True,
+                "conflicts": [{"reason": "Apple stores the selected app-info and version fields in separate resources"}]}
     client = context.get_asc_client()
     resolved = client.resolve_app(app_id, platform=platform)
     if (session_key != make_session_key(bundle_id=app_id, platform=platform, version_id=resolved.version_id)
@@ -159,22 +186,54 @@ def publish_metadata_snapshot(*, snapshot_id: str, session_key: str, confirm: bo
                 all_results.extend({"locale": locale, "field": field, "result": "skipped",
                                     "error": "approval or Apple baseline changed before write"} for field in fields)
                 continue
+            if any((getattr(current_content, field) if current_content is not None else None) != captured["proposed"][field]
+                   for field in fields):
+                # A prior successful publish is not a no-op if Apple changed since then.
+                from asogenic.models.metadata import LocaleState
+                session.clear_published(locale)
+                if staged.state is LocaleState.PUBLISHED:
+                    staged.state = LocaleState.APPROVED
+                context.SESSION_STORE.flush(session_key)
             locale_outcome = publish(session_key=session_key, app_id=app_id, platform=platform,
-                                     locale_ids=[locale], fields=fields)
+                                     locale_ids=[locale], fields=fields,
+                                     _expected_before={locale: captured["before"]}, _atomic_fields=not allow_nonatomic)
+            if locale_outcome.get("verification_error"):
+                raise RuntimeError("Publish read-back failed")
             all_results.extend(locale_outcome["results"])
         outcome = {"results": all_results}
         after_locales = client.fetch_all_localizations(resolved.app_info_id, resolved.version_id)
         after = {locale: {field: getattr(after_locales[locale].to_metadata(), field)
                           if locale in after_locales else None for field in fields} for locale in locales}
+        required = ("name", "description", "keywords", "support_url", "privacy_policy_url")
+        missing_required = {}
+        for locale in locales:
+            content = after_locales[locale].to_metadata() if locale in after_locales else None
+            missing_required[locale] = [field for field in required if content is None or
+                                        not isinstance(getattr(content, field), str) or not getattr(content, field).strip()]
+        verified = bool(all_results) and all(item.get("result") in {"posted", "patched", "already_published"}
+                                             for item in all_results)
+        verified = verified and all(not missing_required[locale] and all(
+            after[locale][field] == captured["proposed"][field] for field in fields)
+            for locale, captured in locales.items())
+        if not verified:
+            from asogenic.models.metadata import LocaleState
+            for locale in locales:
+                session.clear_published(locale)
+                record = session.get(locale)
+                if record is not None and record.state is LocaleState.PUBLISHED:
+                    record.state = LocaleState.APPROVED
+            context.SESSION_STORE.flush(session_key)
         receipt = {"kind": "metadata_publish_receipt", "schema_version": 1, "baseline_id": snapshot_id,
-                   "pending_id": pending_id, "baseline": baseline, "outcome": outcome, "after": after}
+                   "pending_id": pending_id, "baseline": baseline, "outcome": outcome, "after": after,
+                   "missing_required_fields": missing_required, "verified": verified}
         receipt_id = store.create(receipt, retention_days=retention_days)
     except Exception as exc:
         raise asc_state_error("Publish or verification did not complete; inspect Apple state and the pending record",
                               code="PUBLISH_OUTCOME_UNKNOWN", detail={"baseline_id": snapshot_id,
                                                                          "pending_id": pending_id}) from exc
     return {"snapshot_id": snapshot_id, "pending_id": pending_id, "receipt_id": receipt_id,
-            "published": any(item.get("result") in {"posted", "patched"} for item in outcome["results"]),
+            "published": verified and any(item.get("result") in {"posted", "patched"} for item in outcome["results"]),
+            "verified": verified, "missing_required_fields": missing_required,
             "outcome": outcome, "after": after,
             "note": "Writes are not transactional; inspect every result and read-back. Apple may change concurrently."}
 
@@ -207,15 +266,15 @@ def plan_metadata_rollback(*, receipt_id: str) -> dict[str, Any]:
                 reason = "publish read-back did not match the approved value"
             elif current_value != saved:
                 reason = "Apple value changed since publish read-back"
-            elif current is None or (field in {"name", "subtitle", "privacy_policy_url"} and
+            elif current is None or (field in {"name", "subtitle", "privacy_policy_url", "privacy_choices_url", "privacy_policy_text"} and
                                      current.app_info_localization_id is None) or (
-                    field not in {"name", "subtitle", "privacy_policy_url"} and
+                    field not in {"name", "subtitle", "privacy_policy_url", "privacy_choices_url", "privacy_policy_text"} and
                     current.version_localization_id is None):
                 reason = "current localization is missing"
-            elif field in {"name", "subtitle", "privacy_policy_url"} and (
+            elif field in {"name", "subtitle", "privacy_policy_url", "privacy_choices_url", "privacy_policy_text"} and (
                     current.app_info_localization_id != captured["app_info_localization_id"]):
                 reason = "app info localization identity changed"
-            elif field not in {"name", "subtitle", "privacy_policy_url"} and (
+            elif field not in {"name", "subtitle", "privacy_policy_url", "privacy_choices_url", "privacy_policy_text"} and (
                     current.version_localization_id != captured["version_localization_id"]):
                 reason = "version localization identity changed"
             elif before is None or (before == "" and field not in _CLEAR_FIELDS):
@@ -295,18 +354,18 @@ def rollback_metadata_snapshot(
                 if getattr(current_values, field) != receipt["after"][locale][field]:
                     results.append({"locale": locale, "field": field, "result": "skipped",
                                     "error": "Apple value changed since publish read-back"})
-                elif ((field in {"name", "subtitle", "privacy_policy_url"} and
+                elif ((field in {"name", "subtitle", "privacy_policy_url", "privacy_choices_url", "privacy_policy_text"} and
                        current.app_info_localization_id != baseline["localizations"][locale]["app_info_localization_id"]) or
-                      (field not in {"name", "subtitle", "privacy_policy_url"} and
+                      (field not in {"name", "subtitle", "privacy_policy_url", "privacy_choices_url", "privacy_policy_text"} and
                        current.version_localization_id != baseline["localizations"][locale]["version_localization_id"])):
                     results.append({"locale": locale, "field": field, "result": "skipped",
                                     "error": "localization identity changed"})
                 elif field in {"description", "keywords", "whats_new", "support_url", "marketing_url"} and not resolved.is_editable:
                     results.append({"locale": locale, "field": field, "result": "skipped",
                                     "error": "version not editable"})
-                elif (field in {"name", "subtitle", "privacy_policy_url"} and
+                elif (field in {"name", "subtitle", "privacy_policy_url", "privacy_choices_url", "privacy_policy_text"} and
                       current.app_info_localization_id is None) or (
-                        field not in {"name", "subtitle", "privacy_policy_url"} and
+                        field not in {"name", "subtitle", "privacy_policy_url", "privacy_choices_url", "privacy_policy_text"} and
                         current.version_localization_id is None):
                     results.append({"locale": locale, "field": field, "result": "skipped",
                                     "error": "current localization is missing"})
@@ -361,3 +420,186 @@ def rollback_metadata_snapshot(
                                                                           "pending_id": pending_id}) from exc
     return {"receipt_id": receipt_id, "pending_id": pending_id, "audit_id": audit_id, "outcome": results,
             "after": after, "note": "Rollback is not transactional; inspect every field and read-back."}
+
+
+def publish_with_audit(
+    *, session_key: str, app_id: str, platform: str, locale_ids: list[str], scope: str = "all",
+    fields: list[str] | None = None, dry_run: bool = False, retention_days: int = 90,
+    confirm_retention: bool = False, allow_nonatomic: bool = False, allow_irreversible: bool = False,
+) -> dict[str, Any]:
+    """Capture before-values before every public publish and return verified rollback receipts."""
+    from asogenic.models.metadata import PublishScope
+    from asogenic.tools import publish as publish_tools
+
+    if not 1 <= retention_days <= 365:
+        raise validation_error("retention_days must be between 1 and 365", field_name="retention_days")
+    if not dry_run and not confirm_retention:
+        raise validation_error("explicit user confirmation is required to retain publish snapshots", field_name="confirm_retention")
+    if not locale_ids or len(locale_ids) != len(set(locale_ids)):
+        raise validation_error("locale_ids must be non-empty and unique", field_name="locale_ids")
+    try:
+        publish_scope = PublishScope(scope)
+    except ValueError as exc:
+        raise validation_error("unknown publish scope", field_name="scope") from exc
+    if fields is not None and (scope != "all" or not fields or len(fields) != len(set(fields))
+                               or set(fields) - set(_ALL_CONTENT_ATTRS)):
+        raise validation_error("fields must be unique supported fields and cannot be combined with a non-default scope", field_name="fields")
+    session = context.SESSION_STORE.get(session_key)
+    if session is None:
+        raise asc_state_error("session not found", code="NOT_FOUND")
+    client = context.get_asc_client()
+    resolved = client.resolve_app(app_id, platform=platform)
+    if session_key != make_session_key(bundle_id=app_id, platform=platform, version_id=resolved.version_id):
+        raise validation_error("session does not match the resolved app, platform and version", field_name="session_key")
+
+    eligible: dict[str, list[str]] = {}
+    limited = publish_scope.limited_fields
+    for locale in locale_ids:
+        record = session.get(locale)
+        if record is None or not record.is_approved:
+            raise validation_error(f"locale '{locale}' has no approved record", field_name="locale_ids")
+        if record.approved_fields is not None and (fields is None or not set(fields) <= set(record.approved_fields)):
+            raise validation_error(f"fields exceed the approved patch for '{locale}'", field_name="fields")
+        over_limit = record.generated_content.fields_over_limit
+        if limited is not None:
+            over_limit &= limited
+        if fields is not None:
+            over_limit = {value for value in over_limit if publish_tools._FIELD_ATTR[value] in fields}
+        if over_limit:
+            raise validation_error(f"locale '{locale}' has fields over their limit", field_name="locale_ids")
+        selected = set(fields) if fields is not None else set(_ALL_CONTENT_ATTRS)
+        if limited is not None:
+            selected &= {publish_tools._FIELD_ATTR[value] for value in limited} | {
+                "privacy_policy_url", "privacy_choices_url", "privacy_policy_text", "support_url", "marketing_url"}
+        if not resolved.is_editable:
+            selected -= {"description", "keywords", "whats_new", "support_url", "marketing_url"}
+        if resolved.version_id is None:
+            selected -= {"description", "keywords", "whats_new", "promotional_text", "support_url", "marketing_url"}
+        chosen = sorted(name for name in selected if publish_tools._has_text(getattr(record.generated_content, name)))
+        if not chosen:
+            raise validation_error(f"locale '{locale}' has no writable non-empty selected fields", field_name="fields")
+        eligible[locale] = chosen
+
+    preflight = publish_tools.publish(session_key=session_key, app_id=app_id, platform=platform,
+                                      locale_ids=locale_ids, scope=scope, fields=fields, _preflight_only=True)
+    if not preflight.get("preflight_passed"):
+        return {**preflight, "dry_run": dry_run, "audits": []}
+    previews = []
+    for locale, chosen in eligible.items():
+        preview = publish_tools.plan_publish(session_key=session_key, app_id=app_id, platform=platform,
+                                             locale_ids=[locale], fields=chosen)
+        previews.extend(preview["results"])
+    if any(row.get("result") == "blocked" for row in previews):
+        return {"dry_run": dry_run, "published": False, "results": previews, "audits": [],
+                "note": "Preview found blocked fields; no data was written."}
+    source_conflicts = []
+    for row in previews:
+        if row.get("result") != "change":
+            continue
+        record = session.get(row["locale"])
+        if record is not None and record.existing_content is not None:
+            reviewed = getattr(record.existing_content, row["field"])
+            if reviewed != row["before"]:
+                source_conflicts.append({"locale": row["locale"], "field": row["field"],
+                                         "reason": "Apple value changed since source was fetched",
+                                         "reviewed": reviewed, "current": row["before"], "proposed": row["after"]})
+    if source_conflicts:
+        return {"dry_run": dry_run, "published": False, "results": previews, "audits": [],
+                "conflicts": source_conflicts,
+                "note": "Refresh and review the changed Apple values before publishing."}
+    unchanged_results = [{"locale": row["locale"], "field": row["field"], "result": "unchanged"}
+                         for row in previews if row.get("result") == "unchanged"]
+    eligible = {locale: [row["field"] for row in previews if row.get("locale") == locale and row.get("result") == "change"]
+                for locale in eligible}
+    eligible = {locale: chosen for locale, chosen in eligible.items() if chosen}
+    app_info_fields = {"name", "subtitle", "privacy_policy_url", "privacy_choices_url", "privacy_policy_text"}
+    cross_resource = [locale for locale, chosen in eligible.items()
+                      if any(field in app_info_fields for field in chosen) and any(field not in app_info_fields for field in chosen)]
+    prospective_irreversible = []
+    for row in previews:
+        if row.get("result") != "change":
+            continue
+        record = session.get(row["locale"])
+        resource_id = (record.app_info_localization_id if row["field"] in app_info_fields
+                       else record.version_localization_id) if record is not None else None
+        before = row["before"]
+        if resource_id is None or before is None or (before == "" and (row["field"] not in _CLEAR_FIELDS or row["field"] in _REQUIRED_FIELDS)):
+            prospective_irreversible.append({"locale": row["locale"], "field": row["field"], "before": before,
+                                             "reason": "prior value or newly created localization cannot be safely restored automatically"})
+    if dry_run:
+        return {"dry_run": True, "published": False, "results": previews,
+                "requires_nonatomic_override": bool(cross_resource), "cross_resource_locales": cross_resource,
+                "requires_irreversible_override": bool(prospective_irreversible),
+                "irreversible_fields": prospective_irreversible,
+                "note": "Preview only; Apple state may change before publishing."}
+    if cross_resource and not allow_nonatomic:
+        return {"dry_run": False, "published": False, "results": previews,
+                "requires_nonatomic_override": True, "cross_resource_locales": cross_resource,
+                "note": "No data was written. Apple uses separate resources; publish one resource at a time or explicitly allow non-atomic writes."}
+    if not eligible:
+        return {"dry_run": False, "published": False, "results": unchanged_results, "audits": [],
+                "note": "Selected fields already match Apple; no data was written or retained."}
+    if prospective_irreversible and not allow_irreversible:
+        return {"dry_run": False, "published": False, "results": previews,
+                "requires_irreversible_override": True, "conflicts": prospective_irreversible, "audits": [],
+                "note": "No data was written or retained. Review the rollback limitations before proceeding."}
+
+    # Save all baselines before the first Apple write. If storage fails, no Apple write starts.
+    captured = {}
+    for locale, chosen in eligible.items():
+        captured[locale] = capture_metadata_snapshot(session_key=session_key, app_id=app_id, platform=platform,
+            locale_ids=[locale], fields=chosen, confirm=True, retention_days=retention_days)
+    preview_before = {(row["locale"], row["field"]): row["before"] for row in previews if row.get("field") is not None}
+    irreversible = []
+    for locale, baseline in captured.items():
+        captured_locale = baseline["snapshot"]["localizations"][locale]
+        for field in eligible[locale]:
+            resource_id = (captured_locale["app_info_localization_id"] if field in app_info_fields
+                           else captured_locale["version_localization_id"])
+            before = captured_locale["before"][field]
+            if resource_id is None or before is None or (before == "" and (field not in _CLEAR_FIELDS or field in _REQUIRED_FIELDS)):
+                irreversible.append({"locale": locale, "field": field, "before": before,
+                                     "reason": "prior value or newly created localization cannot be safely restored automatically"})
+    if irreversible and not allow_irreversible:
+        return {"dry_run": False, "published": False, "results": previews,
+                "requires_irreversible_override": True, "conflicts": irreversible,
+                "audits": [{"locale": locale, "snapshot_id": item["snapshot_id"]} for locale, item in captured.items()],
+                "note": "No data was written. Review rollback limitations; retained baselines can be deleted."}
+    conflicts = [{"locale": locale, "field": field, "reason": "Apple value changed after preview",
+                  "before": preview_before[(locale, field)], "current": baseline["snapshot"]["localizations"][locale]["before"][field]}
+                 for locale, baseline in captured.items() for field in eligible[locale]
+                 if preview_before[(locale, field)] != baseline["snapshot"]["localizations"][locale]["before"][field]]
+    if conflicts:
+        return {"dry_run": False, "published": False, "results": [], "conflicts": conflicts,
+                "audits": [{"locale": locale, "snapshot_id": item["snapshot_id"]} for locale, item in captured.items()],
+                "note": "Apple changed after the preview; no data was written. Retained baselines can be deleted."}
+    results = list(unchanged_results)
+    audits = []
+    for locale, baseline in captured.items():
+        published = publish_metadata_snapshot(snapshot_id=baseline["snapshot_id"], session_key=session_key,
+                                               confirm=True, retention_days=retention_days,
+                                               allow_nonatomic=allow_nonatomic,
+                                               allow_irreversible=allow_irreversible)
+        outcome = published.get("outcome", {}).get("results", [])
+        results.extend(outcome)
+        before = baseline["snapshot"]["localizations"][locale]["before"]
+        proposed = baseline["snapshot"]["localizations"][locale]["proposed"]
+        after = published.get("after", {}).get(locale, {})
+        changes = [{"field": name, "before": before[name], "proposed": proposed[name], "after": after.get(name)}
+                   for name in eligible[locale]]
+        verified = bool(published.get("verified"))
+        audits.append({"locale": locale, "snapshot_id": baseline["snapshot_id"],
+                       "pending_id": published.get("pending_id"), "receipt_id": published.get("receipt_id"),
+                       "change_set_id": published.get("receipt_id"), "verified": verified, "conflicts": published.get("conflicts", []),
+                       "missing_required_fields": published.get("missing_required_fields", {}).get(locale), "changes": changes})
+    try:
+        current_state = client.resolve_app(app_id, platform=platform).version_state
+        version_state_after = current_state if isinstance(current_state, str) else None
+    except Exception:  # noqa: BLE001 - write receipts remain valid even if this extra read fails
+        version_state_after = None
+    return {"dry_run": False, "published": bool(audits) and all(item["verified"] for item in audits),
+            "change_set_id": audits[0]["change_set_id"] if len(audits) == 1 else None,
+            "version_state_before": resolved.version_state if isinstance(resolved.version_state, str) else None,
+            "version_state_after": version_state_after,
+            "results": results, "audits": audits,
+            "note": "Snapshots are retained for the selected period. Writes are not transactional; rollback is available only for eligible fields and cannot always remove newly created localizations."}

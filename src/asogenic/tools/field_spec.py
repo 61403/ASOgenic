@@ -18,7 +18,7 @@ BARRED_CONTENT_RULES = [
 ]
 
 # Never AI-generated: ported from the source as-is.
-_NON_GENERABLE_URL_FIELDS = ("marketing_url", "support_url", "privacy_policy_url")
+_NON_GENERABLE_FIELDS = ("marketing_url", "support_url", "privacy_policy_url", "privacy_choices_url", "privacy_policy_text")
 
 _FIELD_ATTR_NAMES = {
     MetadataField.NAME: "name",
@@ -45,7 +45,7 @@ def get_field_spec(*, locale: str, fields: list[str] | None = None) -> dict[str,
             "generable": True,
             "barred_rules": BARRED_CONTENT_RULES,
         }
-    for attr in _NON_GENERABLE_URL_FIELDS:
+    for attr in _NON_GENERABLE_FIELDS:
         spec[attr] = {"limit": None, "is_byte_limit": False, "generable": False, "barred_rules": []}
 
     if fields is not None:

@@ -23,6 +23,8 @@ def _metadata_to_dict(m: MetadataLocalization | None) -> dict[str, Any] | None:
         "marketing_url": m.marketing_url,
         "support_url": m.support_url,
         "privacy_policy_url": m.privacy_policy_url,
+        "privacy_choices_url": m.privacy_choices_url,
+        "privacy_policy_text": m.privacy_policy_text,
     }
 
 
@@ -72,6 +74,7 @@ def session_to_dict(session: WorkspaceSession) -> dict[str, Any]:
         "records": {locale_id: _record_to_dict(r) for locale_id, r in session.records.items()},
         "published_content_hash": session.published_hashes(),
         "product_context": session.product_context,
+        "manual_attestations": session.manual_attestations,
     }
 
 
@@ -81,4 +84,5 @@ def session_from_dict(data: dict[str, Any]) -> WorkspaceSession:
         session.records[locale_id] = _record_from_dict(record_data)
     session.load_published_hashes(data.get("published_content_hash", {}))
     session.product_context = data.get("product_context")
+    session.manual_attestations = data.get("manual_attestations") or {}
     return session

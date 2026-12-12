@@ -18,7 +18,7 @@ from typing import Any
 from asogenic import context
 from asogenic.errors import ASOgenicError, asc_state_error, validation_error
 from asogenic.tools.image_validation import validated_image
-from asogenic.tools.media_io import BinarySource, upload_operations
+from asogenic.tools.media_io import BinarySource, open_staged_media, upload_operations
 
 # How long/many times upload_screenshot polls assetDeliveryState after commit before giving up
 # and reporting whatever it last saw. Apple's own processing is genuinely async and can outlast
@@ -77,6 +77,123 @@ def list_screenshots(*, app_id: str, platform: str, locale: str) -> dict[str, An
     }
 
 
+def get_screenshot_manifest(*, app_id: str, platform: str, locale: str) -> dict[str, Any]:
+    """Read the ordered legacy screenshot sets and each asset's Apple-provided metadata."""
+    from asogenic.tools.screenshot_download import _image_url
+
+    localization_id = _resolve_version_localization_id(app_id, platform, locale)
+    client = context.get_asc_client()
+    sets = client.list_screenshot_sets(localization_id)
+    output = []
+    checksums: dict[str, list[str]] = {}
+    for group in sets:
+        screenshots = []
+        for position, screenshot_id in enumerate(group.screenshot_ids, 1):
+            entry: dict[str, Any] = {"screenshot_id": screenshot_id, "position": position,
+                                     "locale": locale, "display_type": group.display_type}
+            try:
+                response = client.get_resource(f"/v1/appScreenshots/{screenshot_id}", params={
+                    "fields[appScreenshots]": "fileName,fileSize,sourceFileChecksum,imageAsset,assetDeliveryState"})
+                data = response.get("data") or {}
+                if data.get("id") != screenshot_id:
+                    raise asc_state_error("Apple returned a different screenshot identity", code="MALFORMED_RESPONSE")
+                attrs = data.get("attributes") or {}
+                asset = attrs.get("imageAsset")
+                entry.update({"file_name": attrs.get("fileName"), "file_size": attrs.get("fileSize"),
+                              "source_checksum": attrs.get("sourceFileChecksum"),
+                              "delivery_state": (attrs.get("assetDeliveryState") or {}).get("state"),
+                              "width": None, "height": None, "thumbnail_url": None})
+                if isinstance(entry["source_checksum"], str) and entry["source_checksum"]:
+                    checksums.setdefault(entry["source_checksum"], []).append(screenshot_id)
+                if asset:
+                    _url, width, height = _image_url(asset)
+                    thumb_width = min(width, 200)
+                    thumb_height = max(1, round(height * thumb_width / width))
+                    entry.update({"width": width, "height": height,
+                                  "thumbnail_url": asset["templateUrl"].replace("{w}", str(thumb_width)).replace("{h}", str(thumb_height)).replace("{f}", "png")})
+            except ASOgenicError as exc:
+                entry["error"] = str(exc)
+            screenshots.append(entry)
+        output.append({"screenshot_set_id": group.id, "display_type": group.display_type, "screenshots": screenshots})
+    duplicates = [ids for ids in checksums.values() if len(ids) > 1]
+    return {"locale": locale, "screenshot_sets": output, "duplicate_checksum_groups": duplicates,
+            "note": "Positions follow Apple relationship order. Source checksums are supplied by Apple; processed thumbnails are not the original file or a SHA-256 verification."}
+
+
+def preview_screenshot_contact_sheet(*, images: list[dict[str, Any]]) -> dict[str, Any]:
+    """Create a bounded, in-memory visual preview without mutating Apple or saving a file."""
+    import base64
+    import io
+    from contextlib import ExitStack
+
+    from PIL import Image, ImageDraw, ImageOps
+
+    if not isinstance(images, list) or not 1 <= len(images) <= 10:
+        raise validation_error("images must contain one to ten screenshots", field_name="images")
+    columns = min(4, len(images))
+    rows = (len(images) + columns - 1) // columns
+    tile_width, tile_height = 240, 380
+    sheet = Image.new("RGB", (columns * tile_width, rows * tile_height), "#eeeeee")
+    draw = ImageDraw.Draw(sheet)
+    details = []
+    total_bytes = 0
+    reference = None
+    for index, item in enumerate(images):
+        if not isinstance(item, dict) or not isinstance(item.get("file_name"), str):
+            raise validation_error("every image needs a file_name and exactly one media source", field_name="images")
+        file_name = item["file_name"]
+        if any(item.get(key) is not None and not isinstance(item[key], str)
+               for key in ("image_base64", "image_path", "staged_upload_id", "sha256", "locale", "display_type", "placement_group")):
+            raise validation_error("image source, hash, locale and display type must be text", field_name="images")
+        if len(item.get("image_base64") or "") > ((16 * 1024 * 1024 + 2) // 3) * 4:
+            raise validation_error("contact-sheet image exceeds the preview size limit", field_name="images")
+        with ExitStack() as stack:
+            staged_id = item.get("staged_upload_id")
+            if staged_id is not None:
+                if item.get("image_base64") is not None or item.get("image_path") is not None:
+                    raise validation_error("provide only one media source", field_name="images")
+                source, staged_digest = stack.enter_context(open_staged_media(staged_id))
+                if item.get("sha256") is not None and item["sha256"].lower() != staged_digest:
+                    raise validation_error("staged image does not match the supplied SHA-256", field_name="images")
+                expected = staged_digest
+            else:
+                source = BinarySource.from_inputs(base64_value=item.get("image_base64"), file_path=item.get("image_path"), field_name="image")
+                expected = item.get("sha256")
+            total_bytes += source.size
+            if source.size > 16 * 1024 * 1024 or total_bytes > 80 * 1024 * 1024:
+                raise validation_error("contact-sheet images exceed the preview size limit", field_name="images")
+            frozen, image_details = stack.enter_context(validated_image(source, file_name=file_name, expected_sha256=expected))
+            stream = frozen._stream
+            assert stream is not None
+            stream.seek(0)
+            with Image.open(stream) as image:
+                preview = ImageOps.exif_transpose(image).convert("RGB")
+                preview.thumbnail((220, 330))
+                left = (index % columns) * tile_width + (tile_width - preview.width) // 2
+                top = (index // columns) * tile_height + 5
+                sheet.paste(preview, (left, top))
+            label = f"{index + 1}. " + file_name.encode("ascii", "replace").decode("ascii")[:30]
+            draw.text(((index % columns) * tile_width + 8, (index // columns) * tile_height + 345), label, fill="#222222")
+            dimension_status = "unverified"
+            placement_group = item.get("placement_group")
+            if placement_group:
+                from asogenic.tools.visual_plan import _compatible_specs, _spec_matches
+                if reference is None:
+                    reference = context.get_asc_client().get_resource("/v1/appAssetLibraryRefData")
+                specs = _compatible_specs(reference, "APP_SCREENSHOT", placement_group, "APP_SCREENSHOTS_AND_PREVIEWS")
+                outcomes = [_spec_matches(spec, image_details, file_name) for spec in specs]
+                dimension_status = "matched" if True in outcomes else "mismatch" if outcomes and None not in outcomes else "unverified"
+            details.append({"position": index + 1, "locale": item.get("locale"),
+                            "display_type": item.get("display_type"), "placement_group": placement_group,
+                            "dimension_status": dimension_status, **image_details})
+    output = io.BytesIO()
+    sheet.save(output, format="JPEG", quality=75, optimize=True)
+    if output.tell() > 1024 * 1024:
+        raise validation_error("contact sheet exceeds the preview response limit", field_name="images")
+    return {"content_type": "image/jpeg", "image_base64": base64.b64encode(output.getvalue()).decode("ascii"),
+            "images": details, "note": "Visual preview only. Supply an Apple Asset Library placement_group to check current reference dimensions; verify legacy display-type mapping and placement identity separately."}
+
+
 def upload_screenshot(
     *,
     app_id: str,
@@ -87,6 +204,7 @@ def upload_screenshot(
     image_base64: str | None = None,
     image_path: str | None = None,
     expected_sha256: str | None = None,
+    staged_upload_id: str | None = None,
 ) -> dict[str, Any]:
     """Reserve → PUT the raw bytes → commit in one call.
 
@@ -99,6 +217,18 @@ def upload_screenshot(
             "display_type must be a non-empty App Store Connect display type (for example APP_IPHONE_67)",
             field_name="display_type",
         )
+    if staged_upload_id is not None:
+        if image_base64 is not None or image_path is not None:
+            raise validation_error("provide only one media source", field_name="staged_upload_id")
+
+        with open_staged_media(staged_upload_id) as (staged, digest):
+            if expected_sha256 is not None and expected_sha256.lower() != digest:
+                raise validation_error("staged image does not match the approved SHA-256", field_name="expected_sha256")
+            with validated_image(staged, file_name=file_name, expected_sha256=digest) as (frozen, image):
+                return _upload_validated_screenshot(
+                    app_id=app_id, platform=platform, locale=locale, display_type=display_type,
+                    file_name=file_name, source=frozen, image=image,
+                )
     source = BinarySource.from_inputs(
         base64_value=image_base64, file_path=image_path, field_name="image"
     )
@@ -152,7 +282,8 @@ def _upload_validated_screenshot(
 
     result = {
         "screenshot_set_id": screenshot_set_id, "screenshot_id": screenshot_id, "display_type": display_type,
-        "asset_delivery_state": delivery.get("state"), "image": image,
+        "locale": locale, "file_name": file_name, "asset_delivery_state": delivery.get("state"), "image": image,
+        "ordering_verified": False,
     }
     if delivery.get("state") == "FAILED":
         raise asc_state_error(
@@ -161,6 +292,16 @@ def _upload_validated_screenshot(
             code="STATE_ERROR",
             detail={"screenshot_id": screenshot_id, **delivery},
         )
+    try:
+        observed = next((group for group in client.list_screenshot_sets(version_localization_id)
+                         if group.id == screenshot_set_id and group.display_type == display_type), None)
+        if observed is not None:
+            result["ordered_screenshot_ids"] = observed.screenshot_ids
+            if observed.screenshot_ids.count(screenshot_id) == 1:
+                result["position"] = observed.screenshot_ids.index(screenshot_id) + 1
+                result["ordering_verified"] = True
+    except ASOgenicError as exc:
+        result["ordering_verification_error"] = str(exc)
     if delivery.get("state") not in ("COMPLETE",):
         result["note"] = (
             "Apple is still processing this asset; poll asogenic_get_screenshot_status(screenshot_id) "
@@ -192,8 +333,21 @@ def reorder_screenshots(*, screenshot_set_id: str, screenshot_ids: list[str]) ->
         )
     if len(set(screenshot_ids)) != len(screenshot_ids):
         raise validation_error("screenshot_ids must be unique", field_name="screenshot_ids")
-    context.get_asc_client().replace_relationship(
-        f"/v1/appScreenshotSets/{screenshot_set_id}/relationships/appScreenshots",
-        data=[{"type": "appScreenshots", "id": value} for value in screenshot_ids],
-    )
-    return {"reordered": True, "screenshot_set_id": screenshot_set_id, "screenshot_ids": screenshot_ids}
+    client = context.get_asc_client()
+    path = f"/v1/appScreenshotSets/{screenshot_set_id}/relationships/appScreenshots"
+    before = client.list_resource(path, params={})
+    before_ids = [item.get("id") for item in before if item.get("type") == "appScreenshots"]
+    if len(before_ids) != len(before) or len(before_ids) != len(set(before_ids)) or set(before_ids) != set(screenshot_ids):
+        raise validation_error("reorder requires exactly the current screenshot IDs; refresh the manifest first", field_name="screenshot_ids")
+    client.replace_relationship(path, data=[{"type": "appScreenshots", "id": value} for value in screenshot_ids])
+    try:
+        after = client.list_resource(path, params={})
+        after_ids = [item.get("id") for item in after if item.get("type") == "appScreenshots"]
+        verified = len(after_ids) == len(after) and after_ids == screenshot_ids
+        return {"reordered": True, "verified": verified, "screenshot_set_id": screenshot_set_id,
+                "screenshot_ids": after_ids, "expected_screenshot_ids": screenshot_ids,
+                "note": "Read-back is not atomic with the write; concurrent edits can still occur."}
+    except Exception as exc:  # noqa: BLE001 - the write may have landed despite read-back failure
+        return {"reordered": True, "verified": False, "screenshot_set_id": screenshot_set_id,
+                "expected_screenshot_ids": screenshot_ids, "verification_error": str(exc) if isinstance(exc, ASOgenicError)
+                else "could not read the screenshot order from App Store Connect"}

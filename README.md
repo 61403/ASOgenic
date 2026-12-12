@@ -310,3 +310,14 @@ Feedback, ideas, bugs, and improvements are welcome:
 ## License
 
 MIT. See [LICENSE](LICENSE).
+
+## Publishing metadata safely in 2.0
+
+Metadata publishing supports a dry run and can retain a baseline and receipt for
+eligible rollback. Before a real `asogenic_publish` write, explicitly confirm
+retention with `confirm_retention=true`. Changes that cannot be restored
+automatically, or that span separate Apple resources, are blocked by default;
+the corresponding override requires explicit acceptance. Apple does not offer
+a cross-resource transaction or compare-and-swap, so inspect the returned
+per-locale results and read-back. Review keyword relevance and App Privacy in
+App Store Connect; the server cannot independently verify either.

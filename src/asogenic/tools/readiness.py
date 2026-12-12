@@ -8,6 +8,7 @@ asogenic_publish only ever PATCHes metadata fields, it never asks Apple to revie
 
 from __future__ import annotations
 
+from datetime import UTC, datetime
 from typing import Any
 
 from asogenic import context
@@ -44,6 +45,7 @@ def intake_product_context(
     resolved = client.resolve_app(app_id, platform=platform)
     key = make_session_key(bundle_id=app_id, platform=platform, version_id=resolved.version_id)
     session = context.SESSION_STORE.get_or_create(key)
+    session.manual_attestations.pop("app_privacy", None)
     session.product_context = {
         "what_it_does": what_it_does.strip(),
         "target_audience": target_audience.strip(),
@@ -58,6 +60,22 @@ def intake_product_context(
     return {"session_key": key, "stored": True}
 
 
+def confirm_app_privacy(*, app_id: str, platform: str, confirmed: bool) -> dict[str, Any]:
+    """Record or clear the user's manual App Privacy confirmation for this release session."""
+    client = context.get_asc_client()
+    resolved = client.resolve_app(app_id, platform=platform)
+    if resolved.version_id is None:
+        raise validation_error("no version exists for the requested platform", field_name="platform")
+    key = make_session_key(bundle_id=app_id, platform=platform, version_id=resolved.version_id)
+    session = context.SESSION_STORE.get_or_create(key)
+    if confirmed:
+        session.manual_attestations["app_privacy"] = {"confirmed_at": datetime.now(UTC).isoformat()}
+    else:
+        session.manual_attestations.pop("app_privacy", None)
+    context.SESSION_STORE.flush(key)
+    return {"session_key": key, "user_confirmed": confirmed, "apple_verified": False}
+
+
 def _check(blockers: list[str], warnings: list[str], *, condition: bool, message: str, is_warning: bool = False) -> None:
     if condition:
         return
@@ -65,7 +83,8 @@ def _check(blockers: list[str], warnings: list[str], *, condition: bool, message
 
 
 def get_release_readiness(
-    *, app_id: str, platform: str, required_display_types: list[str] | None = None
+    *, app_id: str, platform: str, required_display_types: list[str] | None = None,
+    required_territory_ids: list[str] | None = None, require_all_territories: bool = False
 ) -> dict[str, Any]:
     """Everything currently blocking (or worth checking before) submitting this app+platform for
     Apple review, gathered from real ASC state in one call instead of an agent piecing it
@@ -145,7 +164,22 @@ def get_release_readiness(
         )
         if isinstance(age_rating, dict) else []
     )
-    age_rating_complete = isinstance(age_rating, dict) and bool(age_rating) and not unanswered_age_rating_fields
+    # A sparse response with only identifiers or optional overrides contains no actual answers.
+    # Apple may omit fields as its questionnaire evolves; do not claim this proves completeness.
+    question_fields = {
+        "advertising", "alcoholTobaccoOrDrugUseOrReferences", "contests", "datingAndRelationships",
+        "gambling", "gamblingSimulated", "gunsOrOtherWeapons", "healthOrWellnessTopics", "lootBox",
+        "medicalOrTreatmentInformation", "messagingAndChat", "parentalControls", "profanityOrCrudeHumor",
+        "ageAssurance", "sexualContentGraphicAndNudity", "sexualContentOrNudity", "sharedLocation",
+        "socialMedia", "socialMediaAgeRestricted", "horrorOrFearThemes", "matureOrSuggestiveThemes",
+        "unrestrictedWebAccess", "userGeneratedContent", "violenceCartoonOrFantasy",
+        "violenceRealisticProlongedGraphicOrSadistic", "violenceRealistic",
+    }
+    answered_questions = [key for key, value in (age_rating or {}).items()
+                          if key in question_fields and value not in (None, "")]
+    age_rating_complete = isinstance(age_rating, dict) and bool(answered_questions) and not unanswered_age_rating_fields
+    if age_rating_complete:
+        warnings.append("Apple does not expose a definitive questionnaire-completion flag; verify the age rating in App Store Connect before submission.")
     _check(
         blockers, warnings, condition=age_rating_complete,
         message=(
@@ -162,24 +196,30 @@ def get_release_readiness(
             message="no base price schedule is set, including a free (0.0) price (asogenic_set_base_price)",
         )
     except ASOgenicError as exc:
-        warnings.append(f"could not check app price schedule: {exc}")
+        blockers.append(f"could not verify the app price schedule: {exc}. Retry or check Pricing in App Store Connect.")
 
+    availability_summary: dict[str, Any] = {"configured_count": None, "missing_territories": None}
     try:
         availability = client.get_app_availability(resolved.app_id)
-        has_available_territory = any(
-            bool((item.get("attributes") or {}).get("available")) for item in availability
-        )
-        _check(
-            blockers, warnings,
-            condition=has_available_territory,
-            message=(
-                "no App Store territory is available — configure App Availability in App Store Connect "
-                "before submitting (Apple exposes this API for verification, while normal release "
-                "territory configuration remains a web-UI task)"
-            ),
-        )
+        available_records = [item for item in availability if (item.get("attributes") or {}).get("available") is True]
+        available_ids = {
+            territory for item in available_records
+            if (territory := (((item.get("relationships") or {}).get("territory") or {}).get("data") or {}).get("id"))
+        }
+        availability_summary["configured_count"] = len(available_records)
+        targets = set(client.list_territories()) if require_all_territories else set(required_territory_ids or [])
+        if require_all_territories and not targets:
+            blockers.append("could not determine the complete App Store territory list; retry availability verification")
+        missing = sorted(targets - available_ids)
+        availability_summary["missing_territories"] = missing if targets else None
+        if not available_records:
+            blockers.append("no App Store territory is available; use asogenic_set_app_availability or configure App Availability in App Store Connect")
+        if missing:
+            blockers.append("required App Store territories are unavailable or missing: " + ", ".join(missing) + " (asogenic_set_app_availability)")
+        if not targets and not require_all_territories:
+            warnings.append("Intended territories were not supplied; availability coverage for the intended market is unverified.")
     except ASOgenicError as exc:
-        warnings.append(f"could not check app availability: {exc}")
+        blockers.append(f"could not verify app availability: {exc}. Retry or check Pricing and Availability in App Store Connect.")
 
     # Both confirmed live against a real reviewSubmissionItems create call — Apple rejects the
     # submission outright without them, but neither is checked anywhere else in this app's
@@ -335,7 +375,16 @@ def get_release_readiness(
             "most common rejection reason."
         )
 
-    return {"ready": not blockers, "blockers": blockers, "warnings": warnings}
+        if not session or not session.manual_attestations.get("app_privacy"):
+            blockers.append(
+                "App Privacy could not be verified. Complete and publish it in App Store Connect, "
+                "then record the user's confirmation with asogenic_confirm_app_privacy."
+            )
+
+    return {"ready": not blockers, "blockers": blockers, "warnings": warnings,
+            "availability": availability_summary,
+            "app_privacy_user_confirmed": bool(session and session.manual_attestations.get("app_privacy")),
+            "app_privacy_apple_verified": False}
 
 
 def submit_for_review(*, app_id: str, platform: str, force: bool = False) -> dict[str, Any]:
@@ -379,19 +428,32 @@ def submit_for_review(*, app_id: str, platform: str, force: bool = False) -> dic
         client.add_review_submission_item(review_submission_id, version_id=resolved.version_id)
     client.confirm_review_submission(review_submission_id)
     state = client.get_review_submission_state(review_submission_id)
-    # READY_FOR_REVIEW is the draft state. A successful PATCH alone is not proof that ASC
-    # accepted the version into its review queue, which previously made stale drafts look sent.
-    submitted = state not in (None, "READY_FOR_REVIEW", "CANCELED")
+    version_id, _, version_state = client.resolve_app_store_version(resolved.app_id, platform=platform)
+    status = _review_status(state, version_state, version_id == resolved.version_id)
     return {
-        "submitted": submitted,
+        "submitted": status == "SUBMITTED",
         "review_submission_id": review_submission_id,
         "state": state,
+        "submission_status": status,
+        "version_state": version_state,
         "next_action": (
             "Review submission is awaiting Apple review."
-            if submitted else
-            "Apple kept this as a draft review submission; inspect the state and item validation before retrying."
+            if status == "SUBMITTED" else
+            "Apple has not confirmed this version in review; inspect its state and item validation before retrying."
         ),
     }
+
+
+def _review_status(state: str | None, version_state: str | None, same_version: bool = True) -> str:
+    """Do not equate Apple's READY_FOR_REVIEW draft with an actual review submission."""
+    if state == "READY_FOR_REVIEW" or version_state == "PREPARE_FOR_SUBMISSION":
+        return "DRAFT"
+    if same_version and state in {"WAITING_FOR_REVIEW", "IN_REVIEW"} and version_state in {
+        "WAITING_FOR_REVIEW", "IN_REVIEW", "PENDING_DEVELOPER_RELEASE", "PENDING_APPLE_RELEASE", "READY_FOR_SALE"
+    }:
+        return "SUBMITTED"
+    return "UNCONFIRMED"
+
 
 
 def cancel_review_submission(*, app_id: str, platform: str) -> dict[str, Any]:
@@ -420,10 +482,16 @@ def get_review_submission_status(*, app_id: str, platform: str) -> dict[str, Any
     resolved = client.resolve_app(app_id, platform=platform)
     submission_id = client.get_active_review_submission(resolved.app_id, platform=platform)
     if submission_id is None:
-        return {"active": False, "review_submission_id": None, "state": None, "item_ids": []}
+        return {"active": False, "review_submission_id": None, "state": None, "item_ids": [],
+                "submission_status": "NONE", "submitted": False, "version_state": resolved.version_state}
+    state = client.get_review_submission_state(submission_id)
+    status = _review_status(state, resolved.version_state)
     return {
         "active": True,
         "review_submission_id": submission_id,
-        "state": client.get_review_submission_state(submission_id),
+        "state": state,
+        "submission_status": status,
+        "submitted": status == "SUBMITTED",
+        "version_state": resolved.version_state,
         "item_ids": client.list_review_submission_items(submission_id),
     }

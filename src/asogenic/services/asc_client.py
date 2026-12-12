@@ -164,6 +164,7 @@ class ResolvedApp:
     version_id: str | None
     is_editable: bool
     version_state: str | None
+    primary_locale: str | None = None
 
 
 @dataclass(frozen=True)
@@ -366,6 +367,18 @@ class ASCClient:
             except ValueError:
                 body = None
             message = api_message(body, status_code=response.status_code, fallback=response.reason_phrase)
+            diagnostics = self._error_details(body)
+            context_parts = []
+            for diagnostic in diagnostics:
+                source = diagnostic.get("source")
+                pointer = source.get("pointer") or source.get("parameter") if isinstance(source, dict) else None
+                detail = diagnostic.get("detail") or diagnostic.get("title")
+                pieces = [str(value)[:2000] for value in (diagnostic.get("code"), detail, pointer,
+                                                            diagnostic.get("associated_resource")) if value]
+                if pieces:
+                    context_parts.append(" | ".join(pieces))
+            if context_parts:
+                message += "; Apple diagnostics: " + "; ".join(context_parts)
             raise asc_state_error(
                 message,
                 code=self._first_error_code(body) or f"HTTP_{response.status_code}",
@@ -376,7 +389,7 @@ class ASCClient:
                 # it behind the generic summary.
                 detail={
                     "status_code": response.status_code,
-                    "errors": self._error_details(body),
+                    "errors": diagnostics,
                 },
             )
 
@@ -399,13 +412,33 @@ class ASCClient:
         errors = body.get("errors") if isinstance(body, dict) else body
         if not isinstance(errors, list):
             return []
-        return [
-            {
-                key: value for key, value in error.items()
-                if key in {"code", "title", "detail", "source", "links"}
-            }
-            for error in errors if isinstance(error, dict)
-        ]
+        result: list[dict[str, Any]] = []
+
+        def collect(value: Any, depth: int, resource: str | None = None) -> None:
+            if depth > 6 or len(result) >= 25:
+                return
+            if isinstance(value, list):
+                for item in value[:25]:
+                    collect(item, depth + 1, resource)
+            elif isinstance(value, dict):
+                record = {key: item for key, item in value.items()
+                          if key in {"code", "title", "detail", "source", "links"}}
+                if any(key in record for key in ("code", "title", "detail")):
+                    if resource:
+                        record["associated_resource"] = resource[:1000]
+                    result.append(record)
+                meta = value.get("meta")
+                if isinstance(meta, dict):
+                    collect(meta.get("associatedErrors"), depth + 1, resource)
+                collect(value.get("associatedErrors"), depth + 1, resource)
+                if not record:
+                    for key, item in list(value.items())[:25]:
+                        if key not in {"meta", "associatedErrors"}:
+                            child_resource = f"{resource}/{key}" if resource else str(key)
+                            collect(item, depth + 1, child_resource)
+
+        collect(errors, 0)
+        return result
 
     def _get_all_pages(
         self, path: str, *, params: dict[str, Any], included_out: list[dict[str, Any]] | None = None
@@ -584,6 +617,7 @@ class ASCClient:
             version_id=version_id,
             is_editable=is_editable,
             version_state=version_state,
+            primary_locale=app.primary_locale,
         )
 
     def create_app_store_version(
@@ -685,6 +719,8 @@ class ASCClient:
                 name=attrs.get("name") or "",
                 subtitle=attrs.get("subtitle") or "",
                 privacy_policy_url=attrs.get("privacyPolicyUrl") or "",
+                privacy_choices_url=attrs.get("privacyChoicesUrl") or "",
+                privacy_policy_text=attrs.get("privacyPolicyText") or "",
             )
 
         if version_id is not None:
@@ -703,6 +739,8 @@ class ASCClient:
                     name=existing.name if existing else "",
                     subtitle=existing.subtitle if existing else "",
                     privacy_policy_url=existing.privacy_policy_url if existing else "",
+                    privacy_choices_url=existing.privacy_choices_url if existing else "",
+                    privacy_policy_text=existing.privacy_policy_text if existing else "",
                     description=attrs.get("description") or "",
                     keywords=attrs.get("keywords") or "",
                     promotional_text=attrs.get("promotionalText") or "",
@@ -715,7 +753,8 @@ class ASCClient:
     # -- writes (publish) --------------------------------------------------------------
 
     def create_app_info_localization(
-        self, *, app_info_id: str, locale: str, name: str = "", subtitle: str = "", privacy_policy_url: str = ""
+        self, *, app_info_id: str, locale: str, name: str = "", subtitle: str = "", privacy_policy_url: str = "",
+        privacy_choices_url: str = "", privacy_policy_text: str = ""
     ) -> str:
         attributes: dict[str, Any] = {"locale": locale}
         if name:
@@ -724,6 +763,10 @@ class ASCClient:
             attributes["subtitle"] = subtitle
         if privacy_policy_url:
             attributes["privacyPolicyUrl"] = privacy_policy_url
+        if privacy_choices_url:
+            attributes["privacyChoicesUrl"] = privacy_choices_url
+        if privacy_policy_text:
+            attributes["privacyPolicyText"] = privacy_policy_text
         body = {
             "data": {
                 "type": "appInfoLocalizations",
@@ -735,7 +778,8 @@ class ASCClient:
         return str(response["data"]["id"])
 
     def update_app_info_localization(
-        self, localization_id: str, *, name: str = "", subtitle: str = "", privacy_policy_url: str = ""
+        self, localization_id: str, *, name: str = "", subtitle: str = "", privacy_policy_url: str = "",
+        privacy_choices_url: str = "", privacy_policy_text: str = ""
     ) -> None:
         """`privacy_policy_url` lives on this resource (`privacyPolicyUrl`), not on
         appStoreVersionLocalizations — it was readable via fetch_all_localizations but had no
@@ -749,6 +793,10 @@ class ASCClient:
             attributes["subtitle"] = subtitle
         if privacy_policy_url:
             attributes["privacyPolicyUrl"] = privacy_policy_url
+        if privacy_choices_url:
+            attributes["privacyChoicesUrl"] = privacy_choices_url
+        if privacy_policy_text:
+            attributes["privacyPolicyText"] = privacy_policy_text
         if not attributes:
             return
         body = {"data": {"type": "appInfoLocalizations", "id": localization_id, "attributes": attributes}}
@@ -1327,19 +1375,24 @@ class ASCClient:
         return isinstance(body.get("data"), dict)
 
     def get_app_availability(self, app_id: str) -> list[dict[str, Any]]:
-        """Return the app's territory availability records from Apple's v2 availability API."""
-        body = self._get(
-            f"/v1/apps/{app_id}/appAvailabilityV2",
-            params={
-                "include": "territoryAvailabilities",
-                "fields[territoryAvailabilities]": "available,territory",
-            },
+        """Read every territory page, rather than only the first 50 included records."""
+        body = self._get(f"/v1/apps/{app_id}/appAvailabilityV2", params={})
+        data = body.get("data")
+        if not isinstance(data, dict) or not data.get("id"):
+            return []
+        return self._get_all_pages(
+            f"/v2/appAvailabilities/{data['id']}/territoryAvailabilities",
+            params={"limit": 200, "include": "territory",
+                    "fields[territoryAvailabilities]": "available,territory,contentStatuses"},
         )
-        included = body.get("included") or []
-        return [
-            item for item in included
-            if isinstance(item, dict) and item.get("type") == "territoryAvailabilities"
-        ]
+
+    def list_territories(self) -> list[str]:
+        return [str(item["id"]) for item in self._get_all_pages("/v1/territories", params={"limit": 200})]
+
+    def set_territory_availability(self, availability_id: str, *, available: bool) -> None:
+        self._patch(f"/v1/territoryAvailabilities/{availability_id}", json_body={
+            "data": {"type": "territoryAvailabilities", "id": availability_id, "attributes": {"available": available}}
+        })
 
     # -- app privacy ("nutrition label") -------------------------------------------------
     #

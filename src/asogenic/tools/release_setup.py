@@ -12,7 +12,7 @@ from __future__ import annotations
 from typing import Any
 
 from asogenic import context
-from asogenic.errors import asc_state_error, validation_error
+from asogenic.errors import ASOgenicError, asc_state_error, validation_error
 
 
 def list_categories() -> dict[str, Any]:
@@ -166,6 +166,26 @@ def set_category(
     secondary_subcategory_one_id: str | None = None, secondary_subcategory_two_id: str | None = None,
 ) -> dict[str, Any]:
     client = context.get_asc_client()
+    categories = client.list_categories()
+    parents = {row["id"]: set(row.get("subcategories") or []) for row in categories}
+    child_to_parent = {child: parent for parent, children in parents.items() for child in children}
+    for field, value in (("primary_category_id", primary_category_id), ("secondary_category_id", secondary_category_id)):
+        if value in child_to_parent:
+            parent = child_to_parent[value]
+            raise validation_error(
+                f"'{value}' is a subcategory of '{parent}'; use '{parent}' as the top-level category "
+                "and pass the subcategory in the matching *_subcategory_*_id field", field_name=field,
+            )
+        if value and value not in parents:
+            raise validation_error(f"unknown category '{value}'; call asogenic_list_categories", field_name=field)
+    for field, value, parent in (
+        ("primary_subcategory_one_id", primary_subcategory_one_id, primary_category_id),
+        ("primary_subcategory_two_id", primary_subcategory_two_id, primary_category_id),
+        ("secondary_subcategory_one_id", secondary_subcategory_one_id, secondary_category_id),
+        ("secondary_subcategory_two_id", secondary_subcategory_two_id, secondary_category_id),
+    ):
+        if value and (not parent or value not in parents.get(parent, set())):
+            raise validation_error(f"subcategory '{value}' is not listed under category '{parent}'; call asogenic_list_categories", field_name=field)
     resolved = client.resolve_app(app_id, platform=platform)
     client.set_category(
         resolved.app_info_id,
@@ -387,3 +407,63 @@ def set_app_privacy_publish_state(*, app_id: str, published: bool) -> dict[str, 
     numeric_app_id = client.find_app_by_bundle_id(app_id).id
     client.set_app_privacy_publish_state(numeric_app_id, published=published)
     return {"published": published}
+
+
+def _availability_by_territory(records: list[dict[str, Any]]) -> dict[str, dict[str, Any]]:
+    result = {}
+    for record in records:
+        territory = (((record.get("relationships") or {}).get("territory") or {}).get("data") or {}).get("id")
+        if not territory or not record.get("id") or territory in result:
+            raise asc_state_error("Apple returned an incomplete or duplicate territory availability record", code="STATE_ERROR")
+        attrs = record.get("attributes") or {}
+        result[territory] = {"id": record["id"], "available": attrs.get("available"),
+                             "content_statuses": attrs.get("contentStatuses") or []}
+    return result
+
+
+def get_app_availability(*, app_id: str) -> dict[str, Any]:
+    client = context.get_asc_client()
+    app = client.find_app_by_bundle_id(app_id)
+    records = _availability_by_territory(client.get_app_availability(app.id))
+    return {"territories": records, "count": len(records),
+            "note": "Availability is the configured setting; content statuses may still prevent sale."}
+
+
+def set_app_availability(*, app_id: str, available: bool, territory_ids: list[str] | None = None,
+                         all_territories: bool = False) -> dict[str, Any]:
+    """Update selected existing Apple availability records and read them back; writes are not atomic."""
+    if all_territories == bool(territory_ids):
+        raise validation_error("specify either territory_ids or all_territories=true", field_name="territory_ids")
+    if territory_ids and len(territory_ids) != len(set(territory_ids)):
+        raise validation_error("territory_ids must be unique", field_name="territory_ids")
+    client = context.get_asc_client()
+    app = client.find_app_by_bundle_id(app_id)
+    before = _availability_by_territory(client.get_app_availability(app.id))
+    targets = set(client.list_territories()) if all_territories else set(territory_ids or [])
+    if not targets:
+        raise asc_state_error("Apple returned no territories; no availability was changed", code="STATE_ERROR")
+    missing = sorted(targets - set(before))
+    if missing:
+        return {"verified": False, "results": [], "missing_territories": missing,
+                "note": "No changes were made: Apple did not return availability records for every requested territory. Configure missing availability in App Store Connect."}
+    results = []
+    for territory in sorted(targets):
+        item = before[territory]
+        if item["available"] == available:
+            results.append({"territory": territory, "result": "unchanged"})
+            continue
+        try:
+            client.set_territory_availability(item["id"], available=available)
+            results.append({"territory": territory, "result": "updated"})
+        except Exception as exc:  # noqa: BLE001 - retain partial outcomes; Apple writes are nontransactional
+            results.append({"territory": territory, "result": "failed",
+                            "error": str(exc) if isinstance(exc, ASOgenicError) else "could not update App Store Connect"})
+    try:
+        after = _availability_by_territory(client.get_app_availability(app.id))
+        mismatches = sorted(t for t in targets if t not in after or after[t]["available"] != available)
+    except Exception as exc:  # noqa: BLE001 - writes may have landed even when verification fails
+        return {"verified": False, "results": results, "verification_error": str(exc) if isinstance(exc, ASOgenicError) else "could not verify App Store Connect availability",
+                "note": "Writes are not atomic; read back availability before retrying."}
+    return {"verified": not mismatches and all(r["result"] != "failed" for r in results),
+            "results": results, "mismatches": mismatches,
+            "note": "Writes are not atomic. Availability is a setting; content statuses can still prevent sale."}

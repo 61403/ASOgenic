@@ -22,6 +22,35 @@ _READ_ONLY = {"readOnlyHint": True, "destructiveHint": False}
 def register_aso_catalog(server: FastMCP) -> None:
     """Register the shared keyword research and deterministic ASO tools."""
 
+    @server.tool(name="asogenic_prepare_app_store_metadata", annotations=_READ_ONLY)
+    @log_tool_call("asogenic_prepare_app_store_metadata")
+    async def asogenic_prepare_app_store_metadata(
+        app_id: str, platform: str, locale: str, seeds: list[str], target_genre_id: int | None = None,
+        brand_name: str | None = None, excluded_brand_terms: list[str] | None = None,
+    ) -> dict[str, Any]:
+        """Prepare App Store metadata, listing, ASO keywords, subtitle and promotional text for release.
+
+        Reads the App Store Connect source, researches keywords, drafts a search field, validates
+        character limits and checks release readiness. It never publishes or submits. Review the
+        result and approve any later write separately. Supply the source locale and descriptive seeds.
+        """
+        from asogenic.errors import validation_error
+        from asogenic.tools import auth_discovery, publish, readiness
+
+        source = auth_discovery.fetch_source(app_id=app_id, platform=platform, locale=locale)
+        content = source.get("content")
+        if not isinstance(content, dict):
+            raise validation_error("the requested source locale has no existing metadata", field_name="locale")
+        draft = await aso_tools.optimize_source_search(
+            bundle_id=app_id, source_locale=locale, current=content, seeds=seeds,
+            target_genre_id=target_genre_id, brand_name=brand_name, excluded_brand_terms=excluded_brand_terms,
+        )
+        proposed = {**content, "name": draft["name"], "subtitle": draft["subtitle"], "keywords": draft["keywords"]}
+        validation = publish.validate_record(record=proposed)
+        release = readiness.get_release_readiness(app_id=app_id, platform=platform)
+        return {"source": source, "draft": proposed, "research": draft,
+                "validation": validation, "readiness": release, "published": False}
+
     @server.tool(name="asogenic_audit_keywords", annotations=_READ_ONLY)
     @log_tool_call("asogenic_audit_keywords")
     def asogenic_audit_keywords(
@@ -106,8 +135,9 @@ def register_aso_catalog(server: FastMCP) -> None:
         category_name: str | None = None,
         brand_name: str | None = None,
         excluded_brand_terms: list[str] | None = None,
+        required_markets: list[str] | None = None,
     ) -> dict[str, Any]:
-        """Select metadata candidates and pack a byte-exact keyword field from the pool."""
+        """Select metadata candidates and pack a byte-exact keyword field. Optionally require grounded research for specified market IDs."""
         return aso_tools.assemble_locale(
             pool=pool,
             name_candidates=name_candidates,
@@ -118,13 +148,15 @@ def register_aso_catalog(server: FastMCP) -> None:
             category_name=category_name,
             brand_name=brand_name,
             excluded_brand_terms=excluded_brand_terms,
+            required_markets=required_markets,
         )
 
     @server.tool(name="asogenic_list_brand_candidates", annotations=_READ_ONLY)
     @log_tool_call("asogenic_list_brand_candidates")
-    def asogenic_list_brand_candidates(pool: dict[str, Any]) -> list[dict[str, Any]]:
-        """Rank competitor apps whose brands appear among the pool's keyword terms."""
-        return aso_tools.list_brand_candidates(pool=pool)
+    def asogenic_list_brand_candidates(pool: dict[str, Any], include_status: bool = False) -> list[dict[str, Any]] | dict[str, Any]:
+        """Rank competitor apps whose brands appear in the pool. Set include_status for per-term
+        coverage and counts, including selected terms absent from the retained top-app list."""
+        return aso_tools.list_brand_candidates(pool=pool, include_status=include_status)
 
     @server.tool(name="asogenic_edit_keyword_field", annotations=_READ_ONLY)
     @log_tool_call("asogenic_edit_keyword_field")

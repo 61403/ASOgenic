@@ -24,6 +24,14 @@ from asogenic.errors import ASOgenicError, asc_state_error, validation_error
 PNG_SIGNATURE = b"\x89PNG\r\n\x1a\n"
 
 
+def open_staged_media(upload_id: str):
+    """Resolve a staged source through an optional runtime adapter."""
+    opener = getattr(context.get_runtime(), "open_staged_media", None)
+    if not callable(opener):
+        raise validation_error("staged uploads are unavailable in this runtime; provide a local path or Base64", field_name="staged_upload_id")
+    return opener(upload_id)
+
+
 @dataclass(frozen=True)
 class BinarySource:
     """A seekable source with a stable size and MD5 checksum."""

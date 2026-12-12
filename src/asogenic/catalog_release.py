@@ -15,10 +15,25 @@ _READ_ONLY = {"readOnlyHint": True, "destructiveHint": False}
 def register_release_catalog(server: FastMCP) -> None:
     """Register release submission, accessibility, pricing, and privacy tools."""
 
+    @server.tool(name="asogenic_get_app_availability", annotations=_READ_ONLY)
+    @log_tool_call("asogenic_get_app_availability")
+    def asogenic_get_app_availability(app_id: str) -> dict[str, Any]:
+        """Read every configured App Store territory availability and Apple content status."""
+        return release_setup.get_app_availability(app_id=app_id)
+
+    @server.tool(name="asogenic_set_app_availability", annotations={"readOnlyHint": False, "destructiveHint": True, "idempotentHint": True})
+    @log_tool_call("asogenic_set_app_availability")
+    def asogenic_set_app_availability(app_id: str, available: bool, territory_ids: list[str] | None = None,
+                                      all_territories: bool = False) -> dict[str, Any]:
+        """Set selected territories or explicitly all territories, and verify by reading back. Writes are not atomic."""
+        return release_setup.set_app_availability(app_id=app_id, available=available,
+                                                  territory_ids=territory_ids, all_territories=all_territories)
+
     @server.tool(name="asogenic_get_release_readiness", annotations=_READ_ONLY)
     @log_tool_call("asogenic_get_release_readiness", quota_exempt=True)
     def asogenic_get_release_readiness(
-        app_id: str, platform: str, required_display_types: list[str] | None = None
+        app_id: str, platform: str, required_display_types: list[str] | None = None,
+        required_territory_ids: list[str] | None = None, require_all_territories: bool = False
     ) -> dict[str, Any]:
         """Call this before every asogenic_submit_for_review attempt — everything currently stopping
         (or worth checking before) submitting this app+platform for Apple review, gathered from real
@@ -27,15 +42,26 @@ def register_release_catalog(server: FastMCP) -> None:
         shouldn't itself cost you calls.
 
         Returns `{ready: bool, blockers: list[str], warnings: list[str]}`. `ready` is `not blockers`.
-        `blockers` are things Apple's own review flow requires and this server confirmed it can
-        check — each message names the tool that fixes it. `warnings` are real gaps this server
-        can't verify or fill (App Privacy has no API at all; per-device-size screenshot coverage
-        isn't derivable from ASC state) — read them even when `ready` is true, since
+        `blockers` include required checks and an unconfirmed manual App Privacy handoff.
+        `warnings` include gaps the server cannot independently verify. A user's App Privacy
+        confirmation is an attestation, not Apple verification; read warnings even when `ready` is true, since
         asogenic_submit_for_review can still be rejected by Apple over something a warning already
         named."""
         return readiness.get_release_readiness(
-            app_id=app_id, platform=platform, required_display_types=required_display_types
+            app_id=app_id, platform=platform, required_display_types=required_display_types,
+            required_territory_ids=required_territory_ids, require_all_territories=require_all_territories
         )
+
+    @server.tool(
+        name="asogenic_confirm_app_privacy",
+        annotations={"readOnlyHint": False, "destructiveHint": False, "idempotentHint": True},
+    )
+    @log_tool_call("asogenic_confirm_app_privacy")
+    def asogenic_confirm_app_privacy(app_id: str, platform: str, confirmed: bool) -> dict[str, Any]:
+        """Record the user's explicit confirmation that App Privacy is complete and published
+        in App Store Connect, or clear it with confirmed=false. This does not verify Apple state.
+        Ask the user to check the UI first; never infer confirmation from missing errors."""
+        return readiness.confirm_app_privacy(app_id=app_id, platform=platform, confirmed=confirmed)
 
 
     @server.tool(
