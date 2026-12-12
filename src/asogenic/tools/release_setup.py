@@ -417,7 +417,8 @@ def _availability_by_territory(records: list[dict[str, Any]]) -> dict[str, dict[
             raise asc_state_error("Apple returned an incomplete or duplicate territory availability record", code="STATE_ERROR")
         attrs = record.get("attributes") or {}
         result[territory] = {"id": record["id"], "available": attrs.get("available"),
-                             "content_statuses": attrs.get("contentStatuses") or []}
+                             "content_statuses": attrs.get("contentStatuses") or [],
+                             "pre_order_enabled": attrs.get("preOrderEnabled")}
     return result
 
 
@@ -431,7 +432,7 @@ def get_app_availability(*, app_id: str) -> dict[str, Any]:
 
 def set_app_availability(*, app_id: str, available: bool, territory_ids: list[str] | None = None,
                          all_territories: bool = False) -> dict[str, Any]:
-    """Update selected existing Apple availability records and read them back; writes are not atomic."""
+    """Update confirmed pre-order territory availability and read it back; writes are not atomic."""
     if all_territories == bool(territory_ids):
         raise validation_error("specify either territory_ids or all_territories=true", field_name="territory_ids")
     if territory_ids and len(territory_ids) != len(set(territory_ids)):
@@ -446,6 +447,10 @@ def set_app_availability(*, app_id: str, available: bool, territory_ids: list[st
     if missing:
         return {"verified": False, "results": [], "missing_territories": missing,
                 "note": "No changes were made: Apple did not return availability records for every requested territory. Configure missing availability in App Store Connect."}
+    not_preorder = sorted(t for t in targets if before[t]["pre_order_enabled"] is not True)
+    if not_preorder:
+        return {"verified": False, "results": [], "preorder_not_verified": not_preorder,
+                "note": "No changes were made: Apple documents this update endpoint for app pre-orders, and pre-order status was not confirmed for every requested territory. Use App Store Connect for other availability changes."}
     results = []
     for territory in sorted(targets):
         item = before[territory]

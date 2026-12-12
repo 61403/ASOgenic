@@ -22,7 +22,7 @@ _READ_ONLY = {"readOnlyHint": True, "destructiveHint": False}
 def register_aso_catalog(server: FastMCP) -> None:
     """Register the shared keyword research and deterministic ASO tools."""
 
-    @server.tool(name="asogenic_prepare_app_store_metadata", annotations=_READ_ONLY)
+    @server.tool(name="asogenic_prepare_app_store_metadata", annotations={"readOnlyHint": False, "destructiveHint": False})
     @log_tool_call("asogenic_prepare_app_store_metadata")
     async def asogenic_prepare_app_store_metadata(
         app_id: str, platform: str, locale: str, seeds: list[str], target_genre_id: int | None = None,
@@ -32,12 +32,19 @@ def register_aso_catalog(server: FastMCP) -> None:
 
         Reads the App Store Connect source, researches keywords, drafts a search field, validates
         character limits and checks release readiness. It never publishes or submits. Review the
-        result and approve any later write separately. Supply the source locale and descriptive seeds.
+        result and approve any later write separately. Research may update the local cache; existing
+        session drafts and approvals are preserved. This does not create a publishing session. To
+        start one, call asogenic_fetch_source first; fetching replaces any existing locale draft.
+        Supply the source locale and descriptive seeds.
         """
         from asogenic.errors import validation_error
         from asogenic.tools import auth_discovery, publish, readiness
 
-        source = auth_discovery.fetch_source(app_id=app_id, platform=platform, locale=locale)
+        source = auth_discovery.fetch_source(app_id=app_id, platform=platform, locale=locale, _store_session=False)
+        source["session_stored"] = False
+        source["next_action"] = ("This read did not create or update a publishing session. Before approval, "
+                                 "call asogenic_fetch_source for this locale; fetching replaces any existing "
+                                 "draft and approval, so preserve or review them first.")
         content = source.get("content")
         if not isinstance(content, dict):
             raise validation_error("the requested source locale has no existing metadata", field_name="locale")

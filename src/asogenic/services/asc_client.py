@@ -603,14 +603,16 @@ class ASCClient:
 
     def resolve_app(self, bundle_id: str, *, platform: str) -> ResolvedApp:
         app = self.find_app_by_bundle_id(bundle_id)
-        if app.platforms and platform not in app.platforms:
+        # The app's included version relationship may be truncated. Always use the
+        # paginated, platform-filtered endpoint before treating an omitted platform as absent.
+        version_id, is_editable, version_state = self.resolve_app_store_version(app.id, platform=platform)
+        if version_id is None and app.platforms and platform not in app.platforms:
             raise asc_state_error(
-                f"app '{bundle_id}' is not available on platform '{platform}' (available: {', '.join(app.platforms)})",
+                f"app '{bundle_id}' has no App Store version for platform '{platform}' (observed: {', '.join(app.platforms)})",
                 code="PLATFORM_MISMATCH",
-                detail={"requested_platform": platform, "available_platforms": app.platforms},
+                detail={"requested_platform": platform, "observed_platforms": app.platforms},
             )
         app_info_id, _ = self.resolve_app_info(app.id)
-        version_id, is_editable, version_state = self.resolve_app_store_version(app.id, platform=platform)
         return ResolvedApp(
             app_id=app.id,
             app_info_id=app_info_id,
@@ -1383,7 +1385,7 @@ class ASCClient:
         return self._get_all_pages(
             f"/v2/appAvailabilities/{data['id']}/territoryAvailabilities",
             params={"limit": 200, "include": "territory",
-                    "fields[territoryAvailabilities]": "available,territory,contentStatuses"},
+                    "fields[territoryAvailabilities]": "available,territory,contentStatuses,preOrderEnabled"},
         )
 
     def list_territories(self) -> list[str]:

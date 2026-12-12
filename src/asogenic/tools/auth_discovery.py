@@ -299,7 +299,7 @@ def list_locales(*, app_id: str, platform: str) -> dict[str, Any]:
     return result
 
 
-def fetch_source(*, app_id: str, platform: str, locale: str) -> dict[str, Any]:
+def fetch_source(*, app_id: str, platform: str, locale: str, _store_session: bool = True) -> dict[str, Any]:
     client = context.get_asc_client()
     resolved = client.resolve_app(app_id, platform=platform)
     content_by_locale = client.fetch_all_localizations(resolved.app_info_id, resolved.version_id)
@@ -351,19 +351,20 @@ def fetch_source(*, app_id: str, platform: str, locale: str) -> dict[str, Any]:
 
     display_name = next((loc.display_name for loc in APP_STORE_LOCALES if loc.id == locale), locale)
     session_key = make_session_key(bundle_id=app_id, platform=platform, version_id=resolved.version_id)
-    session = context.SESSION_STORE.get_or_create(session_key)
-    session.put(
-        LocalizationRecord(
-            id=locale,
-            display_name=display_name,
-            existing_content=content,
-            app_info_localization_id=localization_ids["app_info_localization_id"],
-            version_localization_id=localization_ids["version_localization_id"],
-            generated_content=content if content is not None else MetadataLocalization(),
-            state=LocaleState.POPULATED if content is not None else LocaleState.EMPTY,
+    if _store_session:
+        session = context.SESSION_STORE.get_or_create(session_key)
+        session.put(
+            LocalizationRecord(
+                id=locale,
+                display_name=display_name,
+                existing_content=content,
+                app_info_localization_id=localization_ids["app_info_localization_id"],
+                version_localization_id=localization_ids["version_localization_id"],
+                generated_content=content if content is not None else MetadataLocalization(),
+                state=LocaleState.POPULATED if content is not None else LocaleState.EMPTY,
+            )
         )
-    )
-    context.SESSION_STORE.flush(session_key)
+        context.SESSION_STORE.flush(session_key)
 
     return {
         "content": content.__dict__ if content is not None else None,

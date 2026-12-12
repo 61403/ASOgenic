@@ -36,3 +36,78 @@ def test_staged_upload_delegates_to_runtime_adapter(monkeypatch):
 
     monkeypatch.setattr(context, "get_runtime", lambda: Runtime())
     assert open_staged_media("example") == ("opened", "example")
+
+
+def test_availability_update_refuses_unverified_preorder_before_writes(monkeypatch):
+    from types import SimpleNamespace
+    from asogenic.tools import release_setup
+
+    class Client:
+        def find_app_by_bundle_id(self, _):
+            return SimpleNamespace(id="app")
+        def get_app_availability(self, _):
+            return [{"id": "record", "attributes": {"available": False},
+                     "relationships": {"territory": {"data": {"id": "USA"}}}}]
+        def set_territory_availability(self, *args, **kwargs):
+            raise AssertionError("unverified pre-orders must not be changed")
+
+    monkeypatch.setattr(release_setup.context, "get_asc_client", lambda: Client())
+    result = release_setup.set_app_availability(app_id="com.example.app", available=True, territory_ids=["USA"])
+    assert not result["verified"]
+    assert result["preorder_not_verified"] == ["USA"]
+    assert result["results"] == []
+
+
+def test_screenshot_readback_failures_preserve_uploaded_id(monkeypatch):
+    from types import SimpleNamespace
+    from asogenic.tools import screenshots
+
+    class Client:
+        count = 0
+        def list_screenshot_sets(self, _):
+            self.count += 1
+            if self.count > 1:
+                raise KeyError("malformed Apple response")
+            return []
+        def create_screenshot_set(self, *args, **kwargs):
+            return "set"
+        def reserve_screenshot(self, *args, **kwargs):
+            return {"id": "shot", "attributes": {"uploadOperations": []}}
+        def commit_screenshot(self, *args, **kwargs):
+            pass
+        def get_screenshot_delivery_state(self, _):
+            return {"state": "COMPLETE"}
+
+    client = Client()
+    monkeypatch.setattr(screenshots.context, "get_asc_client", lambda: client)
+    monkeypatch.setattr(screenshots, "_resolve_version_localization_id", lambda *args, **kwargs: "locale")
+    monkeypatch.setattr(screenshots, "upload_operations", lambda *args, **kwargs: None)
+    result = screenshots._upload_validated_screenshot(app_id="com.example.app", platform="IOS", locale="en-US",
+        display_type="APP_IPHONE_67", file_name="image.png", source=SimpleNamespace(size=1, checksum="hash"), image={})
+    assert result["screenshot_id"] == "shot" and not result["ordering_verified"]
+    assert result["ordering_verification_error"]
+
+
+def test_screenshot_delivery_failure_reports_unknown_with_uploaded_id(monkeypatch):
+    from types import SimpleNamespace
+    from asogenic.tools import screenshots
+
+    class Client:
+        def list_screenshot_sets(self, _):
+            return []
+        def create_screenshot_set(self, *args, **kwargs):
+            return "set"
+        def reserve_screenshot(self, *args, **kwargs):
+            return {"id": "shot", "attributes": {"uploadOperations": []}}
+        def commit_screenshot(self, *args, **kwargs):
+            pass
+        def get_screenshot_delivery_state(self, _):
+            raise ValueError("malformed response")
+
+    monkeypatch.setattr(screenshots.context, "get_asc_client", lambda: Client())
+    monkeypatch.setattr(screenshots, "_resolve_version_localization_id", lambda *args, **kwargs: "locale")
+    monkeypatch.setattr(screenshots, "upload_operations", lambda *args, **kwargs: None)
+    result = screenshots._upload_validated_screenshot(app_id="com.example.app", platform="IOS", locale="en-US",
+        display_type="APP_IPHONE_67", file_name="image.png", source=SimpleNamespace(size=1, checksum="hash"), image={})
+    assert result["screenshot_id"] == "shot" and result["asset_delivery_state"] is None
+    assert "unknown" in result["note"] and result["delivery_verification_error"]

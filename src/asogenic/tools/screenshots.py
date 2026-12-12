@@ -273,18 +273,25 @@ def _upload_validated_screenshot(
         raise
 
     delivery: dict[str, Any] = {"state": None, "errors": [], "warnings": []}
-    for attempt in range(_DELIVERY_POLL_ATTEMPTS):
-        delivery = client.get_screenshot_delivery_state(screenshot_id)
-        if delivery.get("state") in ("COMPLETE", "FAILED"):
-            break
-        if attempt < _DELIVERY_POLL_ATTEMPTS - 1:
-            time.sleep(_DELIVERY_POLL_INTERVAL_S)
+    delivery_error = None
+    try:
+        for attempt in range(_DELIVERY_POLL_ATTEMPTS):
+            delivery = client.get_screenshot_delivery_state(screenshot_id)
+            if delivery.get("state") in ("COMPLETE", "FAILED"):
+                break
+            if attempt < _DELIVERY_POLL_ATTEMPTS - 1:
+                time.sleep(_DELIVERY_POLL_INTERVAL_S)
+    except Exception:  # noqa: BLE001 - the upload was committed; retain its identity
+        delivery = {"state": None, "errors": [], "warnings": []}
+        delivery_error = "Apple delivery state could not be verified; inspect this screenshot ID before retrying."
 
     result = {
         "screenshot_set_id": screenshot_set_id, "screenshot_id": screenshot_id, "display_type": display_type,
         "locale": locale, "file_name": file_name, "asset_delivery_state": delivery.get("state"), "image": image,
         "ordering_verified": False,
     }
+    if delivery_error:
+        result["delivery_verification_error"] = delivery_error
     if delivery.get("state") == "FAILED":
         raise asc_state_error(
             f"screenshot upload was accepted but Apple's asset pipeline rejected the image: "
@@ -300,12 +307,14 @@ def _upload_validated_screenshot(
             if observed.screenshot_ids.count(screenshot_id) == 1:
                 result["position"] = observed.screenshot_ids.index(screenshot_id) + 1
                 result["ordering_verified"] = True
-    except ASOgenicError as exc:
-        result["ordering_verification_error"] = str(exc)
-    if delivery.get("state") not in ("COMPLETE",):
+    except Exception:  # noqa: BLE001 - preserve the uploaded ID even for malformed read-back
+        result["ordering_verification_error"] = "Screenshot ordering could not be verified; inspect this screenshot ID before retrying."
+    if delivery_error:
+        result["note"] = "The delivery state is unknown; check asogenic_get_screenshot_status(screenshot_id) before retrying or submitting."
+    elif delivery.get("state") not in ("COMPLETE",):
         result["note"] = (
-            "Apple is still processing this asset; poll asogenic_get_screenshot_status(screenshot_id) "
-            "to confirm it lands as COMPLETE before submitting for review."
+            "Apple has not reported completion; poll asogenic_get_screenshot_status(screenshot_id) "
+            "before submitting for review."
         )
     return result
 

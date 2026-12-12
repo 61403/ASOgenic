@@ -608,3 +608,93 @@ def test_blank_required_privacy_url_is_not_treated_as_safe_automatic_rollback():
     assert not result["published"] and result["requires_irreversible_override"]
     assert result["conflicts"][0]["field"] == "privacy_policy_url"
     client.update_app_info_localization.assert_not_called()
+
+
+async def test_prepare_metadata_preserves_approved_session_draft(monkeypatch):
+    from fastmcp import Client, FastMCP
+    from asogenic.core_catalog import register_aso_catalog
+    from asogenic.tools import aso, readiness
+
+    key, _, client, _ = _setup_publish()
+    client.resolve_app.return_value.primary_locale = "en-US"
+    client.resolve_app.return_value.version_state = "PREPARE_FOR_SUBMISSION"
+    record = context.SESSION_STORE.get(key).get("en-US")
+    assert record.is_approved and record.generated_content.name == "New"
+
+    async def optimize(**kwargs):
+        return {"name": "Suggested", "subtitle": "", "keywords": "new"}
+
+    monkeypatch.setattr(aso, "optimize_source_search", optimize)
+    monkeypatch.setattr(readiness, "get_release_readiness", lambda **kwargs: {"ready": False})
+    server = FastMCP("prepare-test")
+    register_aso_catalog(server)
+    async with Client(server) as mcp:
+        result = await mcp.call_tool("asogenic_prepare_app_store_metadata", {
+            "app_id": "com.example.app", "platform": "IOS", "locale": "en-US", "seeds": ["example"]})
+    assert result.data["draft"]["name"] == "Suggested"
+    current = context.SESSION_STORE.get(key).get("en-US")
+    assert current is record and current.is_approved and current.generated_content.name == "New"
+
+
+def test_partial_publish_preserves_prior_receipts_and_unattempted_baselines(monkeypatch):
+    from asogenic.errors import asc_state_error
+
+    key = session_key(bundle_id="com.example.app", platform="IOS", version_id="v1")
+    session = context.SESSION_STORE.get_or_create(key)
+    state = {"en-US": "Old EN", "fr-FR": "Old FR", "de-DE": "Old DE"}
+    for locale in state:
+        session.put(LocalizationRecord(id=locale, display_name=locale, existing_content=None,
+            app_info_localization_id="ai-"+locale, version_localization_id="vi-"+locale,
+            generated_content=MetadataLocalization(name="New "+locale), state=LocaleState.APPROVED,
+            is_approved=True, approved_fields=["name"]))
+    client = Mock()
+    client.resolve_app.return_value = Mock(app_info_id="info", version_id="v1", is_editable=True,
+                                           version_state="PREPARE_FOR_SUBMISSION")
+    client.fetch_all_localizations.side_effect = lambda *_: {locale: ASCLocalizationData(
+        locale=locale, app_info_localization_id="ai-"+locale, version_localization_id="vi-"+locale,
+        name=value, description="Description", keywords="keywords", support_url="https://example.com/support",
+        privacy_policy_url="https://example.com/privacy") for locale, value in state.items()}
+    client.update_app_info_localization.side_effect = lambda ident, **data: state.update({ident[3:]: data["name"]})
+    context.set_asc_client(client)
+    original = snapshots.publish_metadata_snapshot
+    calls = []
+    def fail_second(**kwargs):
+        calls.append(kwargs["snapshot_id"])
+        if len(calls) == 2:
+            raise asc_state_error("unknown outcome", code="PUBLISH_OUTCOME_UNKNOWN", detail={"pending_id": "pending-second"})
+        return original(**kwargs)
+    monkeypatch.setattr(snapshots, "publish_metadata_snapshot", fail_second)
+    result = snapshots.publish_with_audit(session_key=key, app_id="com.example.app", platform="IOS",
+        locale_ids=list(state), fields=["name"], confirm_retention=True)
+    assert result["partial_outcome"] and not result["published"]
+    assert result["audits"][0]["receipt_id"] and result["audits"][0]["verified"]
+    assert result["audits"][1]["pending_id"] == "pending-second" and result["audits"][1]["outcome_unknown"]
+    assert result["unattempted_locales"] == ["de-DE"] and set(result["retained_baselines"]) == set(state)
+    assert state == {"en-US": "New en-US", "fr-FR": "Old FR", "de-DE": "Old DE"}
+    assert len(calls) == 2
+
+
+async def test_prepare_as_first_call_explains_no_session_created(monkeypatch):
+    from fastmcp import Client, FastMCP
+    from asogenic.core_catalog import register_aso_catalog
+    from asogenic.tools import aso, readiness
+
+    key = session_key(bundle_id="com.example.app", platform="IOS", version_id="v1")
+    client = Mock()
+    client.resolve_app.return_value = Mock(app_info_id="info", version_id="v1", is_editable=True,
+        version_state="PREPARE_FOR_SUBMISSION", primary_locale="en-US")
+    client.fetch_all_localizations.return_value = {"en-US": ASCLocalizationData(locale="en-US",
+        app_info_localization_id="ai", version_localization_id="vi", name="Source")}
+    context.set_asc_client(client)
+    async def optimize(**kwargs):
+        return {"name": "Suggested", "subtitle": "", "keywords": "new"}
+    monkeypatch.setattr(aso, "optimize_source_search", optimize)
+    monkeypatch.setattr(readiness, "get_release_readiness", lambda **kwargs: {"ready": False})
+    server = FastMCP("prepare-test")
+    register_aso_catalog(server)
+    async with Client(server) as mcp:
+        result = await mcp.call_tool("asogenic_prepare_app_store_metadata", {
+            "app_id": "com.example.app", "platform": "IOS", "locale": "en-US", "seeds": ["example"]})
+    assert result.data["source"]["session_stored"] is False
+    assert "asogenic_fetch_source" in result.data["source"]["next_action"]
+    assert context.SESSION_STORE.get(key) is None

@@ -25,7 +25,12 @@ def register_release_catalog(server: FastMCP) -> None:
     @log_tool_call("asogenic_set_app_availability")
     def asogenic_set_app_availability(app_id: str, available: bool, territory_ids: list[str] | None = None,
                                       all_territories: bool = False) -> dict[str, Any]:
-        """Set selected territories or explicitly all territories, and verify by reading back. Writes are not atomic."""
+        """Update selected pre-order territories or explicitly all confirmed pre-order territories.
+
+        Apple documents this endpoint for app pre-orders. If pre-order status is not confirmed
+        for every selected territory, no changes are made; use App Store Connect for other
+        availability changes. Writes are not atomic; inspect read-back results.
+        """
         return release_setup.set_app_availability(app_id=app_id, available=available,
                                                   territory_ids=territory_ids, all_territories=all_territories)
 

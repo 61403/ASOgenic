@@ -576,10 +576,24 @@ def publish_with_audit(
     results = list(unchanged_results)
     audits = []
     for locale, baseline in captured.items():
-        published = publish_metadata_snapshot(snapshot_id=baseline["snapshot_id"], session_key=session_key,
-                                               confirm=True, retention_days=retention_days,
-                                               allow_nonatomic=allow_nonatomic,
-                                               allow_irreversible=allow_irreversible)
+        try:
+            published = publish_metadata_snapshot(snapshot_id=baseline["snapshot_id"], session_key=session_key,
+                                                   confirm=True, retention_days=retention_days,
+                                                   allow_nonatomic=allow_nonatomic,
+                                                   allow_irreversible=allow_irreversible)
+        except Exception as exc:  # noqa: BLE001 - stop the batch and preserve every retained ID
+            from asogenic.errors import ASOgenicError
+            detail = exc.detail if isinstance(exc, ASOgenicError) and isinstance(exc.detail, dict) else {}
+            audits.append({"locale": locale, "snapshot_id": baseline["snapshot_id"],
+                           "pending_id": detail.get("pending_id"), "receipt_id": None,
+                           "change_set_id": None, "verified": False,
+                           "outcome_unknown": True})
+            attempted = {item["locale"] for item in audits}
+            return {"dry_run": False, "published": False, "partial_outcome": True,
+                    "results": results, "audits": audits,
+                    "retained_baselines": {name: item["snapshot_id"] for name, item in captured.items()},
+                    "unattempted_locales": [name for name in captured if name not in attempted],
+                    "note": "Publishing stopped after an error. Earlier verified receipts remain available; inspect the affected locale and pending record before retrying."}
         outcome = published.get("outcome", {}).get("results", [])
         results.extend(outcome)
         before = baseline["snapshot"]["localizations"][locale]["before"]
