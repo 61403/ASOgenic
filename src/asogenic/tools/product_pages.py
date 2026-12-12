@@ -20,7 +20,7 @@ from typing import TYPE_CHECKING, Any
 from asogenic import context
 from asogenic.errors import ASOgenicError, asc_state_error, validation_error
 from asogenic.tools.image_validation import inspect_image, validated_image
-from asogenic.tools.media_io import BinarySource, upload_operations
+from asogenic.tools.media_io import BinarySource, open_staged_media, upload_operations
 
 if TYPE_CHECKING:
     from asogenic.services.asc_client import ASCClient
@@ -217,7 +217,8 @@ def _require_localization_type(localization_type: str) -> str:
 def upload_asset_library_asset(*, library_id: str, kind: str, category: str, file_name: str,
                                asset_base64: str | None = None, asset_path: str | None = None,
                                reference_name: str | None = None,
-                               expected_sha256: str | None = None) -> dict[str, Any]:
+                               expected_sha256: str | None = None,
+                               staged_upload_id: str | None = None) -> dict[str, Any]:
     resource = ASSET_KINDS.get(kind)
     if resource is None:
         raise validation_error("kind must be 'image' or 'video'", field_name="kind")
@@ -229,6 +230,19 @@ def upload_asset_library_asset(*, library_id: str, kind: str, category: str, fil
         raise validation_error(
             f"{kind} file must use one of {sorted(allowed_suffixes)}", field_name="file_name"
         )
+    if staged_upload_id is not None:
+        if asset_base64 is not None or asset_path is not None:
+            raise validation_error("provide only one media source", field_name="staged_upload_id")
+        if kind != "image":
+            raise validation_error("staged uploads currently support images only", field_name="kind")
+
+        with open_staged_media(staged_upload_id) as (staged, digest):
+            if expected_sha256 is not None and expected_sha256.lower() != digest:
+                raise validation_error("staged image does not match the approved SHA-256", field_name="expected_sha256")
+            with validated_image(staged, file_name=file_name, expected_sha256=digest) as (frozen, image):
+                return _upload_library_source(client=_client(), source=frozen, resource=resource, library_id=library_id,
+                                              category=category, file_name=file_name, reference_name=reference_name,
+                                              image=image)
     source = BinarySource.from_inputs(
         base64_value=asset_base64, file_path=asset_path, field_name="asset"
     )
@@ -431,6 +445,20 @@ def list_optimization_treatments(*, test_id: str) -> dict[str, Any]:
     }
 
 
+def create_optimization_treatment(*, test_id: str, name: str) -> dict[str, Any]:
+    if not test_id.strip():
+        raise validation_error("test_id must not be empty", field_name="test_id")
+    if not name.strip():
+        raise validation_error("name must not be empty", field_name="name")
+    return _client().create_resource(
+        "appStoreVersionExperimentTreatments",
+        attributes={"name": name},
+        relationships={"appStoreVersionExperimentV2": {
+            "data": {"type": "appStoreVersionExperiments", "id": test_id},
+        }},
+    )
+
+
 def list_treatment_localizations(*, treatment_id: str, locale: str | None = None) -> dict[str, Any]:
     if not treatment_id.strip():
         raise validation_error("treatment_id must not be empty", field_name="treatment_id")
@@ -499,7 +527,7 @@ def upload_ppo_treatment_asset(
     file_name: str, placement_type: str, placement_group: str,
     asset_base64: str | None = None, asset_path: str | None = None,
     reference_name: str | None = None, replace_placement_id: str | None = None,
-    expected_sha256: str | None = None,
+    expected_sha256: str | None = None, staged_upload_id: str | None = None,
 ) -> dict[str, Any]:
     """Upload one Asset Library asset and place it on exactly one PPO treatment locale.
 
@@ -516,10 +544,22 @@ def upload_ppo_treatment_asset(
             raise validation_error(f"{field_name} must not be empty", field_name=field_name)
     if replace_placement_id is not None and not replace_placement_id.strip():
         raise validation_error("replace_placement_id must not be empty", field_name="replace_placement_id")
+    if staged_upload_id is not None and kind != "image":
+        raise validation_error("staged uploads currently support images only", field_name="kind")
 
     if kind == "image":
-        inspected = inspect_image(file_name=file_name, image_base64=asset_base64, image_path=asset_path,
-                                  expected_sha256=expected_sha256)
+        if staged_upload_id is not None:
+            if asset_base64 is not None or asset_path is not None:
+                raise validation_error("provide only one media source", field_name="staged_upload_id")
+
+            with open_staged_media(staged_upload_id) as (source, digest):
+                if expected_sha256 is not None and expected_sha256.lower() != digest:
+                    raise validation_error("staged image does not match the approved SHA-256", field_name="expected_sha256")
+                with validated_image(source, file_name=file_name, expected_sha256=digest) as (_, inspected):
+                    pass
+        else:
+            inspected = inspect_image(file_name=file_name, image_base64=asset_base64, image_path=asset_path,
+                                      expected_sha256=expected_sha256)
         expected_sha256 = inspected["sha256"]
     elif expected_sha256 is not None:
         raise validation_error("expected_sha256 is supported for image uploads only", field_name="expected_sha256")
@@ -569,7 +609,7 @@ def upload_ppo_treatment_asset(
     uploaded = upload_asset_library_asset(
         library_id=library_id, kind=kind, category=category, file_name=file_name,
         asset_base64=asset_base64, asset_path=asset_path, reference_name=reference_name,
-        expected_sha256=expected_sha256,
+        expected_sha256=expected_sha256, staged_upload_id=staged_upload_id,
     )
     asset = uploaded.get("asset") or {}
     asset_id = _require_resource_id(asset, resource="Asset Library asset")

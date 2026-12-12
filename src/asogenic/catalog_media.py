@@ -211,13 +211,16 @@ def register_media_catalog(server: FastMCP) -> None:
         asset_path: str | None = None,
         reference_name: str | None = None,
         expected_sha256: str | None = None,
+        staged_upload_id: str | None = None,
     ) -> dict[str, Any]:
         """Reserve, stream, commit, and verify an Asset Library image or video.
 
-        Provide exactly one of ``asset_base64`` or ``asset_path``. Local paths are useful for large
+        Provide exactly one of ``asset_base64``, ``asset_path``, or ``staged_upload_id``. Local paths are useful for large
         videos in stdio/local deployments. Hosted callers cannot access their own filesystem: use
-        Base64 only for media within the request limit, or run the local stdio server. A hosted
-        staged-upload session is not available yet. Image uploads support expected_sha256 to
+        Base64 only for media within the request limit, or run the local stdio server. The hosted
+        HTTP body limit is 20 MiB, including JSON and Base64 overhead; raw files must be smaller
+        than about 15 MiB. Use the staged-upload tools for larger hosted PNG/JPEG files, or
+        local stdio. Image uploads support expected_sha256 to
         require exactly the previously inspected file.
         """
         return product_pages.upload_asset_library_asset(
@@ -229,6 +232,7 @@ def register_media_catalog(server: FastMCP) -> None:
             asset_path=asset_path,
             reference_name=reference_name,
             expected_sha256=expected_sha256,
+            staged_upload_id=staged_upload_id,
         )
 
     @server.tool(
@@ -288,6 +292,11 @@ def register_media_catalog(server: FastMCP) -> None:
         localization_id: str,
         localization_type: str = "appStoreVersionLocalizations",
     ) -> dict[str, Any]:
+        """Create one placement. Parallel creation does not guarantee the desired display order.
+
+        List placements after creation, reorder the complete placement group using
+        asogenic_reorder_asset_library_placements, then read it back to verify the order.
+        """
         return product_pages.create_placement(
             asset_id=asset_id,
             asset_kind=asset_kind,
@@ -435,6 +444,15 @@ def register_media_catalog(server: FastMCP) -> None:
         """List the treatments for one PPO test, including their localized treatment metadata."""
         return product_pages.list_optimization_treatments(test_id=test_id)
 
+    @server.tool(
+        name="asogenic_create_product_page_optimization_treatment",
+        annotations={"readOnlyHint": False, "destructiveHint": False, "idempotentHint": False},
+    )
+    @log_tool_call("asogenic_create_product_page_optimization_treatment")
+    def asogenic_create_product_page_optimization_treatment(test_id: str, name: str) -> dict[str, Any]:
+        """Create a treatment in a v2 PPO test. List treatments before retrying an uncertain result."""
+        return product_pages.create_optimization_treatment(test_id=test_id, name=name)
+
     @server.tool(name="asogenic_list_ppo_treatment_localizations", annotations=_READ_ONLY)
     @log_tool_call("asogenic_list_ppo_treatment_localizations")
     def asogenic_list_ppo_treatment_localizations(
@@ -473,14 +491,17 @@ def register_media_catalog(server: FastMCP) -> None:
         reference_name: str | None = None,
         replace_placement_id: str | None = None,
         expected_sha256: str | None = None,
+        staged_upload_id: str | None = None,
     ) -> dict[str, Any]:
         """Upload an Asset Library image/video and place it on exactly one PPO treatment locale.
 
         ``asset_path`` is available only in stdio/local deployments. Hosted callers must use
-        Base64 within the request limit; a hosted staged-upload session is not available yet.
+        Base64 within the request limit or a finalized staged-upload for PNG/JPEG files.
 
-        Set ``replace_placement_id`` to replace an existing treatment placement after the new
-        asset is uploaded and placed. The default product-page localization is never targeted.
+        Set ``replace_placement_id`` to replace an existing treatment placement. After the new
+        asset is uploaded and confirmed ready, the old placement is deleted before the new one
+        is created; a later failure can leave the old slot empty. The default product-page
+        localization is never targeted.
         """
         return product_pages.upload_ppo_treatment_asset(
             treatment_id=treatment_id,
@@ -496,6 +517,7 @@ def register_media_catalog(server: FastMCP) -> None:
             reference_name=reference_name,
             replace_placement_id=replace_placement_id,
             expected_sha256=expected_sha256,
+            staged_upload_id=staged_upload_id,
         )
 
     @server.tool(name="asogenic_plan_visual_assets", annotations=_READ_ONLY)
@@ -528,6 +550,24 @@ def register_media_catalog(server: FastMCP) -> None:
             file_name=file_name, image_base64=image_base64, image_path=image_path,
             expected_sha256=expected_sha256,
         )
+
+    @server.tool(name="asogenic_preview_screenshot_contact_sheet", annotations=_READ_ONLY)
+    @log_tool_call("asogenic_preview_screenshot_contact_sheet")
+    def asogenic_preview_screenshot_contact_sheet(images: list[dict[str, Any]]) -> dict[str, Any]:
+        """Create a numbered JPEG contact sheet without uploading or changing App Store Connect.
+        Supply one to ten image_base64, local image_path, or hosted staged_upload_id sources;
+        each item needs file_name and may provide sha256. The response includes image_base64,
+        source dimensions and hashes. Supply placement_group to compare against current Apple Asset
+        Library specs; legacy display-type mapping and placement identity need separate verification."""
+        return screenshots.preview_screenshot_contact_sheet(images=images)
+
+    @server.tool(name="asogenic_get_screenshot_manifest", annotations=_READ_ONLY)
+    @log_tool_call("asogenic_get_screenshot_manifest")
+    def asogenic_get_screenshot_manifest(app_id: str, platform: str, locale: str) -> dict[str, Any]:
+        """Read ordered legacy screenshot sets with locale, display type, position, filename,
+        Apple source checksum, processed dimensions, delivery state and thumbnail URL. Duplicate
+        checksums are flagged; Apple processed images do not prove the original SHA-256."""
+        return screenshots.get_screenshot_manifest(app_id=app_id, platform=platform, locale=locale)
 
     @server.tool(name="asogenic_list_screenshots", annotations=_READ_ONLY)
     @log_tool_call("asogenic_list_screenshots")
@@ -653,14 +693,16 @@ def register_media_catalog(server: FastMCP) -> None:
         image_base64: str | None = None,
         image_path: str | None = None,
         expected_sha256: str | None = None,
+        staged_upload_id: str | None = None,
     ) -> dict[str, Any]:
-        """Upload one screenshot from exactly one of ``image_base64`` or ``image_path``.
+        """Upload one screenshot from exactly one of ``image_base64``, ``image_path``, or ``staged_upload_id``.
         ``image_path`` avoids putting large media into JSON in stdio/local deployments. Hosted
-        callers must use Base64 within the request limit; a staged-upload session is not available.
+        callers must use Base64 within the request limit or the staged-upload tools for PNG/JPEG images.
         Provide expected_sha256 to require the exact inspected image. `display_type` is passed through as Apple's current device-size id;
         the server intentionally does not freeze the API's evolving enum in code.
 
-        Returns `{screenshot_set_id, screenshot_id, display_type, asset_delivery_state, note?}`.
+        Returns screenshot identity, locale, filename, inspected source dimensions/hash and
+        `ordering_verified` with position and observed order when Apple returns them.
         `asset_delivery_state` reflects a short bounded poll after upload (a few seconds) — check it:
         `"COMPLETE"` means Apple accepted the image; anything else and a `note` explains to poll
         asogenic_get_screenshot_status yourself, since Apple's processing can outlast this call's
@@ -675,6 +717,7 @@ def register_media_catalog(server: FastMCP) -> None:
             image_base64=image_base64,
             image_path=image_path,
             expected_sha256=expected_sha256,
+            staged_upload_id=staged_upload_id,
         )
 
     @server.tool(
@@ -698,7 +741,9 @@ def register_media_catalog(server: FastMCP) -> None:
     def asogenic_reorder_screenshots(
         screenshot_set_id: str, screenshot_ids: list[str]
     ) -> dict[str, Any]:
-        """Replace the ordered screenshot list for one device-size set."""
+        """Reorder exactly the existing screenshot IDs for one device-size set. Reads the
+        current relationship before writing and reads it back afterward; inspect `verified`.
+        Concurrent changes can still occur between the check and the write."""
         return screenshots.reorder_screenshots(
             screenshot_set_id=screenshot_set_id, screenshot_ids=screenshot_ids
         )

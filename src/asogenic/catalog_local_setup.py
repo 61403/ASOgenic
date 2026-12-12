@@ -56,6 +56,13 @@ def register_local_setup_catalog(server: FastMCP) -> None:
                 "tool_inventory": "This catalog is available without ASC credentials.",
                 "asc_credentials": {"tool": "asogenic_auth_status"},
             },
+            "unsupported_capabilities": [{
+                "id": "app_privacy_declarations", "status": "ui_only", "code": "APP_PRIVACY_NO_API",
+                "reason": "ASOgenic cannot read or change App Privacy declarations through the supported API.",
+                "workaround": "Open App Store Connect, select the app, complete App Privacy, and publish the responses.",
+                "tools": ["asogenic_get_app_privacy", "asogenic_add_app_privacy_declaration",
+                          "asogenic_remove_app_privacy_declaration", "asogenic_set_app_privacy_publish_state"],
+            }],
             "manual_prerequisites": [
                 "Create the app record in App Store Connect; Apple does not expose app-record creation through its API.",
                 "App Privacy and some subscription setup tasks require supported App Store Connect or RevenueCat UI workflows.",

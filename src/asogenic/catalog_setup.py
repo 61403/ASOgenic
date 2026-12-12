@@ -19,9 +19,19 @@ def register_setup_catalog(server: FastMCP) -> None:
 
     @server.tool(name="asogenic_get_server_info", annotations=_READ_ONLY)
     @log_tool_call("asogenic_get_server_info", quota_exempt=True)
-    def asogenic_get_server_info() -> dict[str, str]:
-        """Return the deployed build and wire-contract versions for client diagnostics."""
-        return release_info()
+    async def asogenic_get_server_info() -> dict[str, str]:
+        """Return the build and the live server-side tool inventory for client diagnostics.
+
+        Compare the JSON-encoded `tool_names` and `tool_count` strings with the tools your client exposes. If they differ,
+        the client catalog is stale or filtered; reconnect or refresh that client. This tool cannot
+        force an external client to refresh its cached catalog.
+        """
+        import hashlib
+        import json
+
+        names = sorted(tool.name for tool in await server.list_tools())
+        return {**release_info(), "tool_count": str(len(names)), "tool_names": json.dumps(names, separators=(",", ":")),
+                "tool_catalog_sha256": hashlib.sha256("\n".join(names).encode()).hexdigest()}
 
     @server.tool(name="asogenic_intake_product_context", annotations=_LOCAL_WRITE)
     @log_tool_call("asogenic_intake_product_context", quota_exempt=True)

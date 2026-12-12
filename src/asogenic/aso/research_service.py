@@ -80,12 +80,14 @@ class ResearchDiagnostics:
 
     stage_counts: Mapping[str, Mapping[str, int]]
     failure_counts: Mapping[str, int]
+    query_history: tuple[tuple[str, str, str], ...]
 
 
 @dataclass
 class _DiagnosticsCollector:
     stage_counts: dict[str, dict[str, int]] = field(default_factory=dict)
     failure_counts: dict[str, int] = field(default_factory=dict)
+    query_history: list[tuple[str, str, str]] = field(default_factory=list)
 
     def record(self, stage: str, error: Exception | None = None) -> None:
         counts = self.stage_counts.setdefault(stage, {"requests": 0, "succeeded": 0, "failed": 0})
@@ -101,6 +103,7 @@ class _DiagnosticsCollector:
         return ResearchDiagnostics(
             MappingProxyType({stage: MappingProxyType(dict(counts)) for stage, counts in self.stage_counts.items()}),
             MappingProxyType(dict(self.failure_counts)),
+            tuple(self.query_history),
         )
 
 
@@ -117,10 +120,12 @@ _current_diagnostics: contextvars.ContextVar[tuple[object, _DiagnosticsCollector
 )
 
 
-def _record_diagnostic(stage: str, error: Exception | None = None) -> None:
+def _record_diagnostic(stage: str, error: Exception | None = None, *, query: str | None = None, source: str | None = None) -> None:
     current = _current_diagnostics.get()
     if current is not None:
         current[1].record(stage, error)
+        if query is not None and source is not None:
+            current[1].query_history.append((source, query, "failed" if error is not None else "succeeded"))
 
 
 ProgressCallback = Callable[[ResearchProgress], None]
@@ -224,15 +229,23 @@ class ASOResearchService:
         return current[1].snapshot()
 
     async def resolve_genre_id(self, *, bundle_id: str) -> int | None:
+        genre_id, _status = await self.resolve_genre_info(bundle_id=bundle_id)
+        return genre_id
+
+    async def resolve_genre_info(self, *, bundle_id: str) -> tuple[int | None, str]:
         if bundle_id in self._cached_genre_ids:
-            return self._cached_genre_ids[bundle_id]
+            return self._cached_genre_ids[bundle_id], "resolved"
         try:
             listing = await self._search_client.lookup(bundle_id=bundle_id, country="US")
         except Exception:  # noqa: BLE001 - genre resolution is best-effort
-            listing = None
-        genre_id = listing.primary_genre_id if listing is not None else None
+            return None, "lookup_failed"
+        if listing is None:
+            return None, "listing_not_found"
+        genre_id = listing.primary_genre_id
+        if genre_id is None:
+            return None, "genre_not_provided"
         self._cached_genre_ids[bundle_id] = genre_id
-        return genre_id
+        return genre_id, "resolved"
 
     async def _own_brand_key(self, bundle_id: str, country: str) -> str | None:
         try:
@@ -248,10 +261,10 @@ class ASOResearchService:
     async def _safe_suggestions(self, term: str, country: str, stage: str = "expanding") -> list[str]:
         try:
             result = await self._hints_client.suggestions(term=term, country=country)
-            _record_diagnostic(stage)
+            _record_diagnostic(stage, query=term, source="autocomplete")
             return result
         except Exception as error:  # noqa: BLE001 - one bad seed must not abort the run
-            _record_diagnostic(stage, error)
+            _record_diagnostic(stage, error, query=term, source="autocomplete")
             return []
 
     async def _expand(
@@ -312,9 +325,9 @@ class ASOResearchService:
     ) -> tuple[str, _TermOutcome | None]:
         try:
             listings = await self._search_client.search(term=term, country=country, limit=SEARCH_DEPTH)
-            _record_diagnostic("harvesting")
+            _record_diagnostic("harvesting", query=term, source="store_search")
         except Exception as error:  # noqa: BLE001 - best-effort
-            _record_diagnostic("harvesting", error)
+            _record_diagnostic("harvesting", error, query=term, source="store_search")
             return term, None
 
         unique_harvested: list[_HarvestedToken] = []
@@ -392,10 +405,20 @@ class ASOResearchService:
         on_progress: ProgressCallback | None = None,
     ) -> KeywordPool:
         _current_diagnostics.set((self, _DiagnosticsCollector()))
-        return await self._research_run(
+        pool = await self._research_run(
             locale_id=locale_id, seeds=seeds, bundle_id=bundle_id, target_genre_id=target_genre_id,
             known_brand_names=known_brand_names, on_progress=on_progress,
         )
+        diagnostics = self.last_diagnostics
+        if diagnostics is not None:
+            pool.research_details = {
+                "queries": [{"source": source, "query": query, "status": status}
+                            for source, query, status in diagnostics.query_history],
+                "failure_counts": dict(diagnostics.failure_counts),
+                "recommendation_inputs": [],
+                "recommendation_status": "not_used",
+            }
+        return pool
 
     async def _research_run(
         self,
@@ -498,6 +521,7 @@ class ASOResearchService:
 
         ranking = rank(results_by_term=results_by_term, target_genre_id=target_genre_id, own_bundle_id=bundle_id)
         brand_keys = set(ranking.exclusive_brand_keys)
+        competitor_title_keys = {_normalise(app.track_name) for app in ranking.brand_candidates if app.track_name}
         hint_brand_keys: set[str] = set()
         for hint in known_brand_names or []:
             key = _brand_key(hint) or _normalise(hint.strip())
@@ -520,6 +544,8 @@ class ASOResearchService:
             # token-level autocomplete extraction for single-word surfaces.
             if sources is not None and KeywordSource.SEED in sources:
                 return False
+            if key in competitor_title_keys:
+                return True
             return bool(indexed_tokens(term, style=style) & brand_keys)
 
         def harvested_relevance(term: str) -> int | None:
@@ -561,7 +587,8 @@ class ASOResearchService:
                     competition=outcome.competition if outcome else 0,
                     relevance=outcome.relevance if outcome else harvested_relevance(term),
                     our_rank=outcome.our_rank if outcome else None,
-                    is_brand_term=has_brand_key(term, sources) and KeywordSource.SEED not in sources,
+                    is_brand_term=(has_brand_key(term, sources) and
+                                   (KeywordSource.SEED not in sources or _normalise(term) in hint_brand_keys)),
                 )
             )
 
@@ -625,7 +652,9 @@ class ASOResearchService:
                 our_rank=min(
                     rank for rank in (previous.our_rank, keyword_term.our_rank) if rank is not None
                 ) if previous.our_rank is not None or keyword_term.our_rank is not None else None,
-                is_brand_term=previous.is_brand_term or keyword_term.is_brand_term,
+                is_brand_term=(previous.is_brand_term or keyword_term.is_brand_term) and (
+                    KeywordSource.SEED not in (previous.sources | keyword_term.sources) or key in hint_brand_keys
+                ),
             )
         terms = list(unique_terms.values())
 

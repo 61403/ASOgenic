@@ -39,6 +39,8 @@ class WorkspaceSession:
         # other tool can generate this; it exists so the generation tools have something real to
         # ground on instead of guessing from bare seed words.
         self.product_context: dict[str, Any] | None = None
+        # User attestations are scoped to this app/platform/version session and are not Apple verification.
+        self.manual_attestations: dict[str, Any] = {}
 
     def put(self, record: LocalizationRecord) -> None:
         self.records[record.id] = record

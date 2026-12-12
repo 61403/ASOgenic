@@ -89,6 +89,8 @@ class MetadataLocalization:
     marketing_url: str = ""
     support_url: str = ""
     privacy_policy_url: str = ""
+    privacy_choices_url: str = ""
+    privacy_policy_text: str = ""
 
     @property
     def has_content(self) -> bool:
@@ -96,7 +98,7 @@ class MetadataLocalization:
 
     @property
     def has_no_version_required_content(self) -> bool:
-        return bool(self.name or self.subtitle or self.promotional_text or self.privacy_policy_url)
+        return bool(self.name or self.subtitle or self.promotional_text or self.privacy_policy_url or self.privacy_choices_url or self.privacy_policy_text)
 
     @property
     def has_version_required_content(self) -> bool:
@@ -170,6 +172,8 @@ class ASCLocalizationData:
     marketing_url: str = ""
     support_url: str = ""
     privacy_policy_url: str = ""
+    privacy_choices_url: str = ""
+    privacy_policy_text: str = ""
 
     def to_metadata(self) -> MetadataLocalization:
         return MetadataLocalization(
@@ -182,6 +186,8 @@ class ASCLocalizationData:
             marketing_url=self.marketing_url,
             support_url=self.support_url,
             privacy_policy_url=self.privacy_policy_url,
+            privacy_choices_url=self.privacy_choices_url,
+            privacy_policy_text=self.privacy_policy_text,
         )
 
 

@@ -15,7 +15,7 @@ from asogenic.aso.listing_tokenizer import (
     is_platform_term,
 )
 from asogenic.aso.listing_tokenizer import normalise as _normalise
-from asogenic.aso.storefront_catalog import KeywordFieldStyle
+from asogenic.aso.storefront_catalog import GroundingExpectation, KeywordFieldStyle
 from asogenic.models.keywords import (
     CoverageReport,
     DroppedTerm,
@@ -357,12 +357,31 @@ def assemble_keywords(
     category_tokens = indexed_tokens(category_name, style=style) if category_name else set()
     brand_tokens = indexed_tokens(brand_name, style=style) if brand_name else set()
     excluded_brand_keys = {_normalise(t) for t in excluded_brand_terms if _normalise(t)}
+    # A signed pool can contain older, differently cased duplicates whose brand flag differs.
+    # Propagate recognized single-token brand identities before phrase splitting.
+    pool_brand_keys = {_normalise(term.term) for term in pool.terms if term.is_brand_term and _normalise(term.term)}
+    single_brand_keys = {key for key in pool_brand_keys if indexed_tokens(key, style=style) == {key}}
     excluded_brand_tokens = {
         _normalise(token)
         for value in excluded_brand_terms
         for token in value.replace(",", " ").split()
         if _normalise(token)
     }
+
+    def explicitly_excluded(term: KeywordTerm) -> bool:
+        words = {_normalise(part) for part in term.term.replace(",", " ").split() if _normalise(part)}
+        return (term.is_brand_term or _normalise(term.term) in excluded_brand_keys
+                or _normalise(term.term) in pool_brand_keys
+                or bool(indexed_tokens(term.term, style=style) & single_brand_keys)
+                or bool(words & excluded_brand_tokens))
+
+    if pool.grounding is GroundingExpectation.NONE:
+        return "", CoverageReport(
+            locale_id=pool.locale_id, covered=[],
+            dropped=[DroppedTerm(term=term, reason=(KeywordDropReason.BRAND_TERM_EXCLUDED
+                                 if explicitly_excluded(term) else KeywordDropReason.NO_GROUNDING))
+                     for term in pool.terms], bytes_used=0, grounding=pool.grounding,
+        )
 
     covered: list[KeywordTerm] = []
     dropped: list[DroppedTerm] = []
@@ -373,25 +392,67 @@ def assemble_keywords(
     # phrase shaping splits multi-word candidates into individual tokens. Without this gate,
     # competitor-only harvests such as "mobile" or "airport" can outrank the supplied seed
     # phrases and become publishable keywords despite having no seed-token overlap.
-    shaped = shape_terms(filter_by_seed_overlap(pool.terms, style=style), style=style)
-    if not any(KeywordSource.SEED in term.sources for term in shaped):
-        # A pool with no seed evidence must never publish competitor-only harvests, but
-        # retain direct autocomplete terms for backward-compatible diagnostics and reports.
-        shaped = [term for term in shaped if KeywordSource.COMPETITOR not in term.sources]
+    candidates = []
+    for term in pool.terms:
+        if explicitly_excluded(term):
+            dropped.append(DroppedTerm(term=term, reason=KeywordDropReason.BRAND_TERM_EXCLUDED))
+        else:
+            candidates.append(term)
+    aligned = filter_by_seed_overlap(candidates, style=style)
+    aligned_ids = {id(term) for term in aligned}
+    dropped.extend(DroppedTerm(term=term, reason=KeywordDropReason.NO_SEED_OVERLAP)
+                   for term in candidates if id(term) not in aligned_ids)
+    # A competitor title is not independent evidence that a fragment is a user query.
+    # Require seed or autocomplete provenance for every publishable candidate.
+    organic = [term for term in aligned if KeywordSource.COMPETITOR not in term.sources or
+               bool(term.sources & {KeywordSource.SEED, KeywordSource.AUTOCOMPLETE})]
+    organic_ids = {id(term) for term in organic}
+    dropped.extend(DroppedTerm(term=term, reason=(KeywordDropReason.UNVERIFIED_PHRASE
+                   if style is KeywordFieldStyle.CJK_PHRASES else KeywordDropReason.COMPETITOR_ONLY))
+                   for term in aligned if id(term) not in organic_ids)
+    aligned = organic
+    shaped = shape_terms(aligned, style=style)
+    if not style.allows_multi_word_terms:
+        seed_tokens = set().union(*(indexed_tokens(term.term, style=style) for term in candidates
+                                    if KeywordSource.SEED in term.sources))
+        if seed_tokens:
+            # Phrase-level overlap is insufficient after splitting: each resulting token must
+            # itself match a seed token, or an opaque prefix can slip into the publish field.
+            filtered = [term for term in shaped if KeywordSource.SEED in term.sources or
+                        not indexed_tokens(term.term, style=style).isdisjoint(seed_tokens)]
+            kept_ids = {id(term) for term in filtered}
+            dropped.extend(DroppedTerm(term=term, reason=KeywordDropReason.NO_SEED_OVERLAP)
+                           for term in shaped if id(term) not in kept_ids)
+            shaped = filtered
+        elif style is KeywordFieldStyle.RTL_SINGLE_WORDS:
+            dropped.extend(DroppedTerm(term=term, reason=KeywordDropReason.NO_SEED_OVERLAP) for term in shaped)
+            shaped = []
     if style is KeywordFieldStyle.CJK_PHRASES:
+        # Competitor-title n-grams are not independently observed search phrases. Without
+        # seed or autocomplete provenance they can be arbitrary partial words.
+        verified_phrases = []
+        for term in shaped:
+            if KeywordSource.SEED in term.sources or KeywordSource.AUTOCOMPLETE in term.sources:
+                verified_phrases.append(term)
+            else:
+                dropped.append(DroppedTerm(term=term, reason=KeywordDropReason.UNVERIFIED_PHRASE))
+        shaped = verified_phrases
         # CJK candidate generation intentionally creates n-grams, but packing every
         # overlapping fragment produces a byte-valid field with unusable repetition.
         # Preserve explicit seeds and prefer the longest researched surface instead.
-        shaped = [
-            term for term in shaped
-            if KeywordSource.SEED in term.sources
-            or not any(
+        nonredundant = []
+        for term in shaped:
+            redundant = KeywordSource.SEED not in term.sources and any(
                 _normalise(term.term) != _normalise(other.term)
                 and _normalise(term.term) in _normalise(other.term)
                 and len(_normalise(other.term)) > len(_normalise(term.term))
                 for other in shaped
             )
-        ]
+            if redundant:
+                dropped.append(DroppedTerm(term=term, reason=KeywordDropReason.REDUNDANT_PHRASE))
+            else:
+                nonredundant.append(term)
+        shaped = nonredundant
 
     for term in shaped:
         key = _normalise(term.term)
@@ -449,16 +510,21 @@ def distribute_source_terms(
     already_covered: set[str],
     excluded_brand_terms: frozenset[str] = frozenset(),
 ) -> dict[str, tuple[str, CoverageReport]]:
-    if not targets:
+    if not targets or pool.grounding is GroundingExpectation.NONE:
         return {}
     style = pool.keyword_style
     excluded_brand_keys = {_normalise(t) for t in excluded_brand_terms}
+    excluded_brand_keys |= {_normalise(term.term) for term in pool.terms if term.is_brand_term}
+    excluded_brand_keys |= {_normalise(token) for value in excluded_brand_terms
+                            for token in value.replace(",", " ").split() if _normalise(token)}
 
     def eligible(term: KeywordTerm) -> bool:
         key = _normalise(term.term)
         if key in already_covered:
             return False
-        if term.is_brand_term and key in excluded_brand_keys:
+        if term.is_brand_term or key in excluded_brand_keys:
+            return False
+        if KeywordSource.COMPETITOR in term.sources and not term.sources & {KeywordSource.SEED, KeywordSource.AUTOCOMPLETE}:
             return False
         if not meets_quality_bar(term):
             return False
