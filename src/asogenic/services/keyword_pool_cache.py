@@ -12,14 +12,14 @@ A future enhancement could persist to disk to survive restarts.
 
 from __future__ import annotations
 
-from collections.abc import Callable
-from collections import OrderedDict
-from copy import deepcopy
-from dataclasses import dataclass
-from datetime import UTC, datetime
 import secrets
 import threading
 import time
+from collections import OrderedDict
+from collections.abc import Callable
+from copy import deepcopy
+from dataclasses import dataclass
+from datetime import UTC, datetime
 from typing import Any
 
 from asogenic.models.keywords import CURRENT_POOL_VERSION, KeywordPool
