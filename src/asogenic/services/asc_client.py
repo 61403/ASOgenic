@@ -165,6 +165,7 @@ class ResolvedApp:
     is_editable: bool
     version_state: str | None
     primary_locale: str | None = None
+    bundle_id: str | None = None
 
 
 @dataclass(frozen=True)
@@ -379,6 +380,8 @@ class ASCClient:
                     context_parts.append(" | ".join(pieces))
             if context_parts:
                 message += "; Apple diagnostics: " + "; ".join(context_parts)
+            if any("REQUIRED_AGREEMENTS_MISSING_OR_EXPIRED" in str(d.get("code", "")) for d in diagnostics):
+                message += ". The Apple Developer Account Holder must review and accept the required agreements in App Store Connect"
             raise asc_state_error(
                 message,
                 code=self._first_error_code(body) or f"HTTP_{response.status_code}",
@@ -507,19 +510,25 @@ class ASCClient:
     # -- ID resolution chain --------------------------------------------------------
 
     def find_app_by_bundle_id(self, bundle_id: str) -> AppSummary:
-        body = self._get(
-            "/v1/apps",
-            params={
-                "filter[bundleId]": bundle_id,
-                "include": "appStoreVersions",
-                "fields[appStoreVersions]": "platform",
-            },
-        )
-        data = body.get("data") or []
+        # MCP callers often provide the numeric App Store ID. Apple interprets
+        # filter[bundleId] literally, so resolve resource IDs through /apps/{id}.
+        params = {"include": "appStoreVersions", "fields[appStoreVersions]": "platform"}
+        if bundle_id.isascii() and bundle_id.isdigit():
+            try:
+                body = self._get(f"/v1/apps/{bundle_id}", params=params)
+            except ASOgenicError as exc:
+                if exc.detail.get("status_code") != 404:
+                    raise
+                body = {}
+            item = body.get("data")
+            data = [item] if isinstance(item, dict) else []
+        else:
+            body = self._get("/v1/apps", params={**params, "filter[bundleId]": bundle_id})
+            data = body.get("data") or []
         if not data:
             raise asc_state_error(
-                f"App '{bundle_id}' does not exist in App Store Connect. Create the app record in the "
-                "App Store Connect web UI, then retry.",
+                f"App '{bundle_id}' was not found for the connected App Store Connect account. "
+                "Check the app ID or bundle ID and the API key's account and app access.",
                 code="APP_NOT_FOUND",
             )
         platform_by_version_id = self._platform_by_version_id(body.get("included") or [])
@@ -620,6 +629,7 @@ class ASCClient:
             is_editable=is_editable,
             version_state=version_state,
             primary_locale=app.primary_locale,
+            bundle_id=getattr(app, "bundle_id", None) or bundle_id,
         )
 
     def create_app_store_version(

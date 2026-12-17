@@ -183,7 +183,7 @@ async def research_keywords(
         cached = deepcopy(cached)
         _without_excluded_brands(cached, excluded_brand_terms)
         result = _research_observability(pool_to_dict(cached), request_fingerprint, seed_fingerprint, True, warnings, rejected_inputs, effective_target_genre_id, accepted_seeds)
-        return pool_signing.sign(result)
+        return pool_signing.sign_for_reuse(result)
 
     pool = await service.research(
         locale_id=locale,
@@ -223,7 +223,7 @@ async def research_keywords(
             ),
             "plan": plan,
         }
-    return pool_signing.sign(result)
+    return pool_signing.sign_for_reuse(result)
 
 
 async def complete_local_research(*, plan: dict[str, Any], evidence: dict[str, Any]) -> dict[str, Any]:
@@ -252,7 +252,7 @@ async def complete_local_research(*, plan: dict[str, Any], evidence: dict[str, A
     )
     result["source"] = "client_collected_evidence"
     result["plan_id"] = verified["plan_id"]
-    return pool_signing.sign(result)
+    return pool_signing.sign_for_reuse(result)
 
 
 def _research_observability(result: dict[str, Any], request_fingerprint: str, seed_fingerprint: str,
@@ -461,7 +461,8 @@ async def resolve_genre(*, bundle_id: str) -> dict[str, Any]:
 
 def assemble_locale(
     *,
-    pool: dict[str, Any],
+    pool: dict[str, Any] | None = None,
+    pool_ref: str | None = None,
     name_candidates: list[str],
     subtitle_candidates: list[str],
     current_name: str,
@@ -472,7 +473,7 @@ def assemble_locale(
     excluded_brand_terms: list[str] | None = None,
     required_markets: list[str] | None = None,
 ) -> dict[str, Any]:
-    verified_pool = pool_signing.verify(pool)
+    verified_pool = pool_signing.verify(pool_signing.resolve_pool(pool=pool, pool_ref=pool_ref))
     if required_markets:
         market = (verified_pool.get("research_provenance") or {}).get("market")
         missing = sorted({item.upper() for item in required_markets} - ({str(market).upper()} if market else set()))
@@ -516,11 +517,12 @@ def assemble_locale(
     return result
 
 
-def list_brand_candidates(*, pool: dict[str, Any], include_status: bool = False) -> list[dict[str, Any]] | dict[str, Any]:
+def list_brand_candidates(*, pool: dict[str, Any] | None = None, pool_ref: str | None = None,
+                          include_status: bool = False) -> list[dict[str, Any]] | dict[str, Any]:
     """The pool's top-ranked apps whose brand became a keyword term — the practical
     "brand-candidate" list once research has already run (KeywordPool only persists the
     top-20 ranked apps, not TopAppRanking's full 60-deep brand-candidate list)."""
-    pool_obj = pool_from_dict(pool_signing.verify(pool))
+    pool_obj = pool_from_dict(pool_signing.verify(pool_signing.resolve_pool(pool=pool, pool_ref=pool_ref)))
     terms: dict[str, str] = {}
     for term in pool_obj.terms:
         key = normalise(term.term)
@@ -674,7 +676,8 @@ async def optimize_source_search(
         "seed_fingerprint": seed_fingerprint,
         "cache_key_version": "research-request-v2",
     })
-    result["pool"] = pool_signing.sign(result["pool"])
+    result["pool"] = pool_signing.sign_for_reuse(result["pool"])
+    result["pool_ref"] = result["pool"]["pool_ref"]
     return result
 
 

@@ -21,7 +21,7 @@ from asogenic.models.metadata import (
     PublishScope,
     measured_length,
 )
-from asogenic.session import session_key as make_session_key
+from asogenic.session import matches_resolved_session
 
 logger = get_logger(__name__)
 
@@ -335,12 +335,14 @@ def publish(*, session_key: str, app_id: str, platform: str, locale_ids: list[st
     """POST/PATCH approved, non-empty, in-scope, in-limit fields for each named locale.
     Per docs/use-cases/05-publish.md: over-limit records are excluded before the request; a
     record is 'published' only once every non-empty field was actually written."""
+    if scope in _ALL_CONTENT_ATTRS and fields is None:
+        fields, scope = [scope], "all"
     try:
         publish_scope = PublishScope(scope)
     except ValueError as exc:
         valid = ", ".join(s.value for s in PublishScope)
         raise validation_error(
-            f"unknown publish scope '{scope}' (expected one of: {valid})", field_name="scope"
+            f"unknown publish scope '{scope}' (expected one of: {valid}; use fields with scope all for individual fields)", field_name="scope"
         ) from exc
     selected_fields = None
     if fields is not None:
@@ -355,8 +357,8 @@ def publish(*, session_key: str, app_id: str, platform: str, locale_ids: list[st
 
     client = context.get_asc_client()
     resolved = client.resolve_app(app_id, platform=platform)
-    if session_key != make_session_key(bundle_id=app_id, platform=platform, version_id=resolved.version_id):
-        raise validation_error("session does not match the resolved app, platform and version", field_name="session_key")
+    if not matches_resolved_session(session_key, requested_id=app_id, resolved=resolved, platform=platform):
+        raise validation_error("session does not match the resolved app, platform and version; use the session key for the current resolved version", field_name="session_key")
 
     # Check the effective full localization against fresh Apple data before the first write.
     # Publishing a narrow patch must preserve omitted values, but it must not quietly leave a
@@ -513,14 +515,14 @@ def verify_published(
         raise asc_state_error(f"no session '{session_key}'", code="NOT_FOUND")
     client = context.get_asc_client()
     resolved = client.resolve_app(app_id, platform=platform)
-    if session_key != make_session_key(bundle_id=app_id, platform=platform, version_id=resolved.version_id):
-        raise validation_error("session does not match the resolved app, platform and version", field_name="session_key")
+    if not matches_resolved_session(session_key, requested_id=app_id, resolved=resolved, platform=platform):
+        raise validation_error("session does not match the resolved app, platform and version; use the session key for the current resolved version", field_name="session_key")
     actual_locales = client.fetch_all_localizations(resolved.app_info_id, resolved.version_id)
     results = []
     for locale in locale_ids:
         record = session.get(locale)
         if record is None or not record.is_approved:
-            results.append({"locale": locale, "field": None, "result": "skipped", "error": "no approved record"})
+            results.append({"locale": locale, "field": None, "result": "skipped", "error": "no approved record; approve this locale in the matching session before continuing"})
             continue
         actual = actual_locales.get(locale)
         saved = actual.to_metadata() if actual is not None else None
@@ -555,8 +557,8 @@ def plan_publish(
         raise asc_state_error(f"no session '{session_key}'", code="NOT_FOUND")
     client = context.get_asc_client()
     resolved = client.resolve_app(app_id, platform=platform)
-    if session_key != make_session_key(bundle_id=app_id, platform=platform, version_id=resolved.version_id):
-        raise validation_error("session does not match the resolved app, platform and version", field_name="session_key")
+    if not matches_resolved_session(session_key, requested_id=app_id, resolved=resolved, platform=platform):
+        raise validation_error("session does not match the resolved app, platform and version; use the session key for the current resolved version", field_name="session_key")
     actual_locales = client.fetch_all_localizations(resolved.app_info_id, resolved.version_id)
     field_types = {attr: field for field, attr in _FIELD_ATTR.items()}
     results: list[dict[str, Any]] = []

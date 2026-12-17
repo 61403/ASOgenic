@@ -59,7 +59,7 @@ class BinarySource:
         if file_path:
             if not context.get_runtime().allows_local_files:
                 raise validation_error(
-                    "local media paths are available only in stdio/local deployments; hosted callers must use Base64 within the request limit or run the local stdio server",
+                    "local media paths are available only in stdio/local deployments; hosted callers must use staged_upload_id where supported, Base64 within the request limit, or the local stdio server",
                     field_name=f"{field_name}_path",
                 )
             path = Path(file_path).expanduser()

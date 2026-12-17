@@ -194,6 +194,12 @@ class _PoolCacheProxy:
     def delete(self, *, bundle_id: str, locale_id: str) -> None:
         self._cache().delete(bundle_id=bundle_id, locale_id=locale_id)
 
+    def remember_signed_pool(self, pool: dict[str, Any]) -> dict[str, Any]:
+        return self._cache().remember_signed_pool(pool)
+
+    def load_signed_pool(self, reference: str) -> dict[str, Any] | None:
+        return self._cache().load_signed_pool(reference)
+
 
 SESSION_STORE = _SessionStoreProxy()
 POOL_CACHE = _PoolCacheProxy()

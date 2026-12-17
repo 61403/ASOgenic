@@ -104,7 +104,10 @@ def register_aso_catalog(server: FastMCP) -> None:
         allow_generic_seeds: bool = False,
         force_refresh: bool = False,
     ) -> dict[str, Any]:
-        """Research one locale using Apple autocomplete and iTunes Search, then cache the pool."""
+        """Research one locale using Apple autocomplete and iTunes Search. Pass the returned
+        pool_ref to assemble_locale or list_brand_candidates to reuse the exact signed pool.
+        References are scoped to this workspace and can expire or be evicted.
+        """
         return await aso_tools.research_keywords(
             bundle_id=bundle_id,
             locale=locale,
@@ -133,20 +136,25 @@ def register_aso_catalog(server: FastMCP) -> None:
     @server.tool(name="asogenic_assemble_locale", annotations=_READ_ONLY)
     @log_tool_call("asogenic_assemble_locale")
     def asogenic_assemble_locale(
-        pool: dict[str, Any],
         name_candidates: list[str],
         subtitle_candidates: list[str],
         current_name: str,
         current_subtitle: str,
+        pool: dict[str, Any] | None = None,
+        pool_ref: str | None = None,
         current_keywords: str = "",
         category_name: str | None = None,
         brand_name: str | None = None,
         excluded_brand_terms: list[str] | None = None,
         required_markets: list[str] | None = None,
     ) -> dict[str, Any]:
-        """Select metadata candidates and pack a byte-exact keyword field. Optionally require grounded research for specified market IDs."""
+        """Select metadata candidates and pack a byte-exact keyword field. Prefer the pool_ref
+        returned by research or source optimization. Alternatively pass the entire signed pool
+        unchanged. Provide exactly one of pool or pool_ref. Optionally require grounded markets.
+        """
         return aso_tools.assemble_locale(
             pool=pool,
+            pool_ref=pool_ref,
             name_candidates=name_candidates,
             subtitle_candidates=subtitle_candidates,
             current_name=current_name,
@@ -160,10 +168,12 @@ def register_aso_catalog(server: FastMCP) -> None:
 
     @server.tool(name="asogenic_list_brand_candidates", annotations=_READ_ONLY)
     @log_tool_call("asogenic_list_brand_candidates")
-    def asogenic_list_brand_candidates(pool: dict[str, Any], include_status: bool = False) -> list[dict[str, Any]] | dict[str, Any]:
+    def asogenic_list_brand_candidates(pool: dict[str, Any] | None = None, include_status: bool = False,
+                                       pool_ref: str | None = None) -> list[dict[str, Any]] | dict[str, Any]:
         """Rank competitor apps whose brands appear in the pool. Set include_status for per-term
-        coverage and counts, including selected terms absent from the retained top-app list."""
-        return aso_tools.list_brand_candidates(pool=pool, include_status=include_status)
+        coverage and counts. Prefer the returned pool_ref, or pass the complete signed pool.
+        Provide exactly one of pool or pool_ref."""
+        return aso_tools.list_brand_candidates(pool=pool, pool_ref=pool_ref, include_status=include_status)
 
     @server.tool(name="asogenic_edit_keyword_field", annotations=_READ_ONLY)
     @log_tool_call("asogenic_edit_keyword_field")
