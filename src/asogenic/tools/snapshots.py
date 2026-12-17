@@ -5,7 +5,8 @@ from typing import Any
 
 from asogenic import context
 from asogenic.errors import asc_state_error, validation_error
-from asogenic.session import matches_resolved_session, session_key as make_session_key
+from asogenic.session import matches_resolved_session
+from asogenic.session import session_key as make_session_key
 from asogenic.tools.publish import _ALL_CONTENT_ATTRS
 
 _REQUIRED_FIELDS = {"name", "description", "keywords", "support_url", "privacy_policy_url"}

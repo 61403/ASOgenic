@@ -5,7 +5,7 @@ from __future__ import annotations
 import os
 
 BUILD_ID = os.environ.get("ASOGENIC_BUILD_ID", "workspace")
-SERVER_VERSION = os.environ.get("ASOGENIC_SERVER_VERSION", "2.0.1")
+SERVER_VERSION = os.environ.get("ASOGENIC_SERVER_VERSION", "2.0.2")
 PUBLIC_CORE_REVISION = os.environ.get("ASOGENIC_PUBLIC_CORE_REVISION", "unknown")
 POOL_SIGNATURE_VERSION = "pool-json-v1"
 CACHE_KEY_VERSION = "research-request-v2"
