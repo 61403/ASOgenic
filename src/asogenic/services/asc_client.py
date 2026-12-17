@@ -629,7 +629,7 @@ class ASCClient:
             is_editable=is_editable,
             version_state=version_state,
             primary_locale=app.primary_locale,
-            bundle_id=app.bundle_id,
+            bundle_id=getattr(app, "bundle_id", None) or bundle_id,
         )
 
     def create_app_store_version(
