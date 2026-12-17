@@ -37,6 +37,15 @@ LOCALIZATION_RELATIONSHIPS = {
 }
 
 
+def _asset_kind(value: str, field: str = "kind") -> str:
+    aliases = {"image": "image", "images": "image", "appassetlibraryimages": "image",
+               "video": "video", "videos": "video", "appassetlibraryvideos": "video"}
+    kind = aliases.get(value.strip().casefold())
+    if kind is None:
+        raise validation_error(f"{field} must identify an image or video asset", field_name=field)
+    return kind
+
+
 def _client() -> ASCClient:
     return context.get_asc_client()
 
@@ -158,9 +167,10 @@ def list_asset_library(*, app_id: str) -> dict[str, Any]:
 
 def list_asset_library_assets(*, library_id: str, kind: str, category: str | None = None,
                               state: str | None = None, spec_id: str | None = None) -> dict[str, Any]:
+    kind = _asset_kind(kind)
     resource = ASSET_KINDS.get(kind)
     if resource is None:
-        raise validation_error("kind must be 'image' or 'video'", field_name="kind")
+        raise validation_error("kind must be 'image' or 'video'; use the kind corresponding to the asset ID", field_name="kind")
     params: dict[str, Any] = {}
     if category:
         params["filter[category]"] = category
@@ -207,10 +217,18 @@ def _validate_poster_frame_time_code(poster_frame_time_code: str) -> None:
         )
 
 
+def _localization_type(value: str) -> str:
+    normalized = value.strip().casefold()
+    for resource, relationship in LOCALIZATION_RELATIONSHIPS.items():
+        if normalized in (resource.casefold(), relationship.casefold()):
+            return resource
+    raise validation_error("unsupported localization_type; use one of: " + ", ".join(LOCALIZATION_RELATIONSHIPS), field_name="localization_type")
+
+
 def _require_localization_type(localization_type: str) -> str:
     relationship = LOCALIZATION_RELATIONSHIPS.get(localization_type)
     if relationship is None:
-        raise validation_error("unsupported localization_type", field_name="localization_type")
+        raise validation_error("unsupported localization_type; use one of: " + ", ".join(LOCALIZATION_RELATIONSHIPS), field_name="localization_type")
     return relationship
 
 
@@ -219,9 +237,10 @@ def upload_asset_library_asset(*, library_id: str, kind: str, category: str, fil
                                reference_name: str | None = None,
                                expected_sha256: str | None = None,
                                staged_upload_id: str | None = None) -> dict[str, Any]:
+    kind = _asset_kind(kind)
     resource = ASSET_KINDS.get(kind)
     if resource is None:
-        raise validation_error("kind must be 'image' or 'video'", field_name="kind")
+        raise validation_error("kind must be 'image' or 'video'; use the kind corresponding to the asset ID", field_name="kind")
     if category not in ASSET_CATEGORIES:
         raise validation_error(f"category must be one of {sorted(ASSET_CATEGORIES)}", field_name="category")
     suffix = f".{file_name.lower().rsplit('.', 1)[-1]}" if "." in file_name else ""
@@ -312,9 +331,10 @@ def _upload_library_source(*, client: ASCClient, source: BinarySource, resource:
 
 def update_asset_library_asset(*, kind: str, asset_id: str, reference_name: str | None = None,
                                archived: bool | None = None, poster_frame_time_code: str | None = None) -> dict[str, Any]:
+    kind = _asset_kind(kind)
     resource = ASSET_KINDS.get(kind)
     if resource is None:
-        raise validation_error("kind must be 'image' or 'video'", field_name="kind")
+        raise validation_error("kind must be 'image' or 'video'; use the kind corresponding to the asset ID", field_name="kind")
     attrs: dict[str, Any] = {}
     if reference_name is not None: attrs["referenceName"] = reference_name
     if archived is not None: attrs["archived"] = archived
@@ -327,9 +347,10 @@ def update_asset_library_asset(*, kind: str, asset_id: str, reference_name: str 
 
 
 def get_asset_library_asset_status(*, kind: str, asset_id: str) -> dict[str, Any]:
+    kind = _asset_kind(kind)
     resource = ASSET_KINDS.get(kind)
     if resource is None:
-        raise validation_error("kind must be 'image' or 'video'", field_name="kind")
+        raise validation_error("kind must be 'image' or 'video'; use the kind corresponding to the asset ID", field_name="kind")
     data = _client().get_resource(f"/v1/{resource}/{asset_id}").get("data") or {}
     attrs = data.get("attributes") or {}
     delivery = attrs.get("assetDeliveryState") or {}
@@ -347,9 +368,10 @@ def get_asset_library_asset_status(*, kind: str, asset_id: str) -> dict[str, Any
 
 
 def delete_asset_library_asset(*, kind: str, asset_id: str) -> dict[str, Any]:
+    kind = _asset_kind(kind)
     resource = ASSET_KINDS.get(kind)
     if resource is None:
-        raise validation_error("kind must be 'image' or 'video'", field_name="kind")
+        raise validation_error("kind must be 'image' or 'video'; use the kind corresponding to the asset ID", field_name="kind")
     current = get_asset_library_asset_status(kind=kind, asset_id=asset_id)
     if str(current.get("state") or "").upper() in {
         "READY_FOR_REVIEW", "WAITING_FOR_REVIEW", "IN_REVIEW", "ACCEPTED", "APPROVED"
@@ -364,15 +386,17 @@ def delete_asset_library_asset(*, kind: str, asset_id: str) -> dict[str, Any]:
 
 
 def list_placements(*, localization_id: str, localization_type: str = "appStoreVersionLocalizations") -> dict[str, Any]:
-    _require_localization_type(localization_type)
+    localization_type = _localization_type(localization_type)
     return {"placements": _client().list_resource(f"/v1/{localization_type}/{localization_id}/placements", params={"sort": "placementGroupPosition"})}
 
 
 def create_placement(*, asset_id: str, asset_kind: str, placement_type: str, placement_group: str,
                      localization_id: str, localization_type: str = "appStoreVersionLocalizations") -> dict[str, Any]:
+    asset_kind = _asset_kind(asset_kind, "asset_kind")
+    localization_type = _localization_type(localization_type)
     resource = ASSET_KINDS.get(asset_kind)
     if resource is None:
-        raise validation_error("asset_kind must be 'image' or 'video'", field_name="asset_kind")
+        raise validation_error("asset_kind must be 'image' or 'video'; use the kind corresponding to the asset ID", field_name="asset_kind")
     for field_name, value in (("asset_id", asset_id), ("placement_type", placement_type), ("placement_group", placement_group), ("localization_id", localization_id)):
         if not value.strip():
             raise validation_error(f"{field_name} must not be empty", field_name=field_name)
@@ -395,6 +419,7 @@ def reorder_placements(
     localization_type: str = "appStoreVersionLocalizations",
 ) -> dict[str, Any]:
     """Replace one Asset Library placement group's order for a localization."""
+    localization_type = _localization_type(localization_type)
     target_relationship = _require_localization_type(localization_type)
     if not localization_id.strip():
         raise validation_error("localization_id must not be empty", field_name="localization_id")

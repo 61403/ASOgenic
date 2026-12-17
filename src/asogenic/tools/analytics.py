@@ -34,14 +34,19 @@ def _list(client: Any, path: str, resource_type: str, *, params: dict[str, Any] 
 
 def _app_id(client: Any, bundle_id: str) -> str:
     if not isinstance(bundle_id, str) or not bundle_id.strip() or len(bundle_id) > 255:
-        raise validation_error("app_id must be a bundle identifier", field_name="app_id")
+        raise validation_error("app_id must be a bundle identifier or numeric App Store ID", field_name="app_id")
     app_id: str = client.find_app_by_bundle_id(bundle_id).id
     _validate_id(app_id, "app_id")
     return app_id
 
 
 def _requests(client: Any, app_id: str) -> list[dict[str, Any]]:
-    return _list(client, f"/v1/apps/{_app_id(client, app_id)}/analyticsReportRequests", "analyticsReportRequests")
+    try:
+        return _list(client, f"/v1/apps/{_app_id(client, app_id)}/analyticsReportRequests", "analyticsReportRequests")
+    except ASOgenicError as exc:
+        if exc.detail.get("status_code") == 403 and "REQUIRED_AGREEMENTS" not in exc.code:
+            exc.message += ". Check that the API key has access to this app and the Sales and Reports or Finance role required for analytics reports"
+        raise
 
 
 def _require_child(rows: list[dict[str, Any]], resource_id: str, field: str) -> dict[str, Any]:

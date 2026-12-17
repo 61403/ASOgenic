@@ -27,7 +27,7 @@ _TOOL_CALLS: dict[tuple[str, str], int] = {}
 _TOOL_DURATION_MS: dict[str, int] = {}
 _TOOL_DURATION_COUNT: dict[str, int] = {}
 
-_SECRET_KEY_MARKERS = ("pem", "secret", "token", "password", "authorization", "base64")
+_SECRET_KEY_MARKERS = ("pem", "secret", "token", "password", "authorization", "base64", "signature", "pool_ref")
 _AUDIT_SAFE_KEYS = frozenset(
     {
         "app_id", "platform", "locale", "session_key", "subscription_id", "group_id",
@@ -91,6 +91,11 @@ def audit_error_detail(exc: BaseException) -> str:
     arbitrary request payload. Exception messages are still redacted and capped because some
     upstream SDKs echo request data in their errors."""
     message = str(exc).strip() or "no message"
+    message = re.sub(r"-----BEGIN [^-]*PRIVATE KEY-----.*?-----END [^-]*PRIVATE KEY-----",
+                     "[redacted]", message, flags=re.DOTALL | re.IGNORECASE)
+    message = re.sub(r"(?i)\bBearer\s+[A-Za-z0-9._~+/=-]+", "Bearer [redacted]", message)
+    message = re.sub(r"\basogenic_sk_[A-Za-z0-9_-]+", "[redacted]", message)
+    message = re.sub(r"\beyJ[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+", "[redacted]", message)
     # Upstream SDK errors occasionally echo a header or credential field. Redact common
     # secret-shaped assignments before the detail becomes durable and operator-visible.
     message = re.sub(
@@ -98,7 +103,43 @@ def audit_error_detail(exc: BaseException) -> str:
         r"\1=[redacted]",
         message,
     )
-    return str(redact(f"{exc.__class__.__name__}: {message}"))[:500]
+    return f"{exc.__class__.__name__}: {message}"[:500]
+
+
+def audit_error_fields(exc: BaseException) -> dict[str, str]:
+    """Preserve typed tool errors for operators without storing request arguments."""
+    from asogenic.errors import ASOgenicError
+
+    if isinstance(exc, ASOgenicError):
+        return {"error_category": exc.category.value, "error_code": exc.code,
+                "error_detail": audit_error_detail(exc)}
+    return {"error_category": "tool_error", "error_code": "uncaught_exception",
+            "error_detail": audit_error_detail(exc)}
+
+
+def _audit_result(tool_name: str, value: Any) -> tuple[str, dict[str, str]]:
+    """Record incomplete publishing even when the tool returns a structured result."""
+    if tool_name != "asogenic_publish" or not isinstance(value, dict):
+        return "ok", {}
+    rows = value.get("results")
+    rows = [row for row in rows if isinstance(row, dict)] if isinstance(rows, list) else []
+    problems = [row for row in rows if row.get("result") in {"failed", "blocked", "skipped"}]
+    written = any(row.get("result") in {"posted", "patched"} for row in rows)
+    verification = value.get("verification")
+    unverified = isinstance(verification, list) and any(
+        isinstance(row, dict) and row.get("ready") is False for row in verification
+    )
+    if not problems and not value.get("verification_error") and not unverified:
+        return "ok", {}
+    reasons = [str(row["error"]) for row in problems[:3] if row.get("error")]
+    if value.get("verification_error"):
+        reasons.append(str(value["verification_error"]))
+    if unverified:
+        reasons.append("Apple read-back did not verify all published fields")
+    detail = audit_error_detail(ValueError("; ".join(reasons) or "Publishing did not complete"))
+    return ("partial" if written else "error"), {
+        "error_category": "publish", "error_code": "publish_incomplete", "error_detail": detail,
+    }
 
 
 _tool_logger = get_logger("asogenic.tools")
@@ -345,15 +386,16 @@ def log_tool_call(tool_name: str, *, quota_exempt: bool = False) -> Callable[[F]
                     _persist_audit(
                         tool_name, "error", kwargs, quota_exempt=quota_exempt, reservation_id=reservation_id,
                         started_at=started_at, duration_ms=duration_ms,
-                        error_category="tool_error", error_code="uncaught_exception", error_detail=audit_error_detail(exc),
+                        **audit_error_fields(exc),
                     )
                     raise
                 duration_ms = int((time.monotonic() - started) * 1000)
-                _record_tool_metric(tool_name, "ok", duration_ms)
-                _tool_logger.info("tool_call ok tool=%s duration_ms=%d", tool_name, duration_ms)
+                outcome, fields = _audit_result(tool_name, value)
+                _record_tool_metric(tool_name, outcome, duration_ms)
+                _tool_logger.info("tool_call %s tool=%s duration_ms=%d", outcome, tool_name, duration_ms)
                 _persist_audit(
-                    tool_name, "ok", kwargs, quota_exempt=quota_exempt, reservation_id=reservation_id,
-                    started_at=started_at, duration_ms=duration_ms,
+                    tool_name, outcome, kwargs, quota_exempt=quota_exempt, reservation_id=reservation_id,
+                    started_at=started_at, duration_ms=duration_ms, **fields,
                 )
                 return value
 
@@ -382,15 +424,16 @@ def log_tool_call(tool_name: str, *, quota_exempt: bool = False) -> Callable[[F]
                 _persist_audit(
                     tool_name, "error", kwargs, quota_exempt=quota_exempt, reservation_id=reservation_id,
                     started_at=started_at, duration_ms=duration_ms,
-                    error_category="tool_error", error_code="uncaught_exception", error_detail=audit_error_detail(exc),
+                    **audit_error_fields(exc),
                 )
                 raise
             duration_ms = int((time.monotonic() - started) * 1000)
-            _record_tool_metric(tool_name, "ok", duration_ms)
-            _tool_logger.info("tool_call ok tool=%s duration_ms=%d", tool_name, duration_ms)
+            outcome, fields = _audit_result(tool_name, value)
+            _record_tool_metric(tool_name, outcome, duration_ms)
+            _tool_logger.info("tool_call %s tool=%s duration_ms=%d", outcome, tool_name, duration_ms)
             _persist_audit(
-                tool_name, "ok", kwargs, quota_exempt=quota_exempt, reservation_id=reservation_id,
-                started_at=started_at, duration_ms=duration_ms,
+                tool_name, outcome, kwargs, quota_exempt=quota_exempt, reservation_id=reservation_id,
+                started_at=started_at, duration_ms=duration_ms, **fields,
             )
             return value
 

@@ -60,6 +60,19 @@ The selected Python must be 3.11 or newer. The Windows server executable is
 manual client examples below use Unix paths and line continuations; on Windows,
 use guided setup or the client's settings UI with Windows paths instead.
 
+## Workflow guidance
+
+Research and source optimization return a `pool_ref`. Pass it to
+`asogenic_assemble_locale` or `asogenic_list_brand_candidates` to reuse the
+signed pool. Alternatively, pass the complete signed pool unchanged. References
+are scoped to the workspace and may expire or be evicted; run research again
+if a reference is unavailable.
+
+App lookup accepts either a bundle identifier or a numeric App Store ID.
+Publishing requires an approved session for the same app, platform, and version.
+Hosted media uploads require a staged upload ID where supported, or Base64
+within the request limit. Local file paths are available in the local server.
+
 ## Updates
 
 With `uvx` on the MCP client's PATH, ASOgenic checks GitHub's latest published

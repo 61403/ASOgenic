@@ -25,6 +25,13 @@ def session_key(*, bundle_id: str, platform: str, version_id: str | None) -> str
     return f"{bundle_id}-{platform}-{version_id or 'none'}"
 
 
+def matches_resolved_session(key: str, *, requested_id: str, resolved: Any, platform: str) -> bool:
+    """Accept either verified identifier for the same app and exact version."""
+    identifiers = (requested_id, getattr(resolved, "app_id", None), getattr(resolved, "bundle_id", None))
+    return any(key == session_key(bundle_id=identifier, platform=platform, version_id=resolved.version_id)
+               for identifier in identifiers if isinstance(identifier, str) and identifier)
+
+
 class WorkspaceSession:
     """Records for every locale in one app/platform/version workspace."""
 

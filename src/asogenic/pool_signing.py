@@ -99,14 +99,46 @@ def sign(pool_dict: dict[str, Any]) -> dict[str, Any]:
     return {**signed_pool, SIGNATURE_VERSION_KEY: CANONICAL_VERSION, SIGNATURE_KEY: signature}
 
 
+def resolve_pool(*, pool: dict[str, Any] | None, pool_ref: str | None) -> dict[str, Any]:
+    """Resolve a producer reference in the caller's cache or accept the full signed pool."""
+    if (pool is None) == (pool_ref is None):
+        raise validation_error("provide exactly one of pool or pool_ref", field_name="pool_ref")
+    if pool_ref is not None:
+        from asogenic import context
+
+        if not 1 <= len(pool_ref) <= 128:
+            raise validation_error("invalid pool_ref; use the reference returned by research", field_name="pool_ref")
+        pool = context.POOL_CACHE.load_signed_pool(pool_ref)
+        if pool is None:
+            raise validation_error(
+                "pool_ref expired or is unavailable in this workspace. Run research again and use the new pool_ref",
+                field_name="pool_ref", code="POOL_REFERENCE_UNAVAILABLE",
+            )
+    assert pool is not None
+    return pool
+
+
+def sign_for_reuse(pool: dict[str, Any]) -> dict[str, Any]:
+    """Sign producer output and offer a compact, workspace-scoped reference."""
+    from asogenic import context
+
+    return context.POOL_CACHE.remember_signed_pool(sign(pool))
+
+
 def verify(pool_dict: dict[str, Any]) -> dict[str, Any]:
     """Returns pool_dict with the signature field stripped, once verified. Raises a typed
     validation error if the signature is missing or doesn't match the contents."""
+    # optimize_source_search returns a result containing the signed pool, while
+    # research_keywords returns the signed pool directly. Accept the intact nested
+    # object without reconstructing or signing any client-provided fields.
+    if SIGNATURE_KEY not in pool_dict and isinstance(pool_dict.get("pool"), dict):
+        pool_dict = pool_dict["pool"]
     signature = pool_dict.get(SIGNATURE_KEY)
     if not signature:
         raise validation_error(
-            "pool is missing its signature — pass the pool exactly as returned by "
-            "asogenic_research_keywords/asogenic_optimize_source_search, unmodified",
+            "pool is missing its signature. Pass the complete result of "
+            "asogenic_research_keywords or the unchanged pool from "
+            "asogenic_optimize_source_search, including _signature and release fields",
             field_name="pool",
         )
     version = pool_dict.get(SIGNATURE_VERSION_KEY)
@@ -120,6 +152,11 @@ def verify(pool_dict: dict[str, Any]) -> dict[str, Any]:
     for field in ("server_build", "contract_version", "pool_signature_version"):
         received = pool_dict.get(field)
         expected = current[field] if field != "pool_signature_version" else CANONICAL_VERSION
+        if received is None:
+            raise validation_error(
+                f"pool is missing {field}. Pass the complete signed pool returned by the research tool",
+                field_name="pool", code="INVALID_POOL_CONTRACT",
+            )
         if received != expected:
             raise validation_error(
                 f"pool belongs to build {pool_dict.get('server_build')!r}; current build is "
@@ -131,7 +168,7 @@ def verify(pool_dict: dict[str, Any]) -> dict[str, Any]:
     expected = hmac.new(_secret(), _canonical(pool_dict), hashlib.sha256).hexdigest()
     if not hmac.compare_digest(str(signature), expected):
         raise validation_error(
-            f"pool signature does not match its contents (expected {expected[:12]}…, received {str(signature)[:12]}…); "
+            "pool signature does not match its contents; "
             "the pool contents changed or were serialized incompatibly after "
             "asogenic_research_keywords/asogenic_optimize_source_search produced it",
             field_name="pool",

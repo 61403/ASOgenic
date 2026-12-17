@@ -5,7 +5,7 @@ from typing import Any
 
 from asogenic import context
 from asogenic.errors import asc_state_error, validation_error
-from asogenic.session import session_key as make_session_key
+from asogenic.session import matches_resolved_session, session_key as make_session_key
 from asogenic.tools.publish import _ALL_CONTENT_ATTRS
 
 _REQUIRED_FIELDS = {"name", "description", "keywords", "support_url", "privacy_policy_url"}
@@ -39,13 +39,13 @@ def capture_metadata_snapshot(
     for locale in locale_ids:
         record = session.get(locale)
         if record is None or not record.is_approved:
-            raise validation_error(f"locale '{locale}' has no approved record", field_name="locale_ids")
+            raise validation_error(f"locale '{locale}' has no approved record; approve it in the matching session before capturing or publishing a snapshot", field_name="locale_ids")
         if record.approved_fields is not None and not set(fields) <= set(record.approved_fields):
             raise validation_error(f"fields exceed the approved patch for '{locale}'", field_name="fields")
     client = context.get_asc_client()
     resolved = client.resolve_app(app_id, platform=platform)
-    if session_key != make_session_key(bundle_id=app_id, platform=platform, version_id=resolved.version_id):
-        raise validation_error("session does not match the resolved app, platform and version", field_name="session_key")
+    if not matches_resolved_session(session_key, requested_id=app_id, resolved=resolved, platform=platform):
+        raise validation_error("session does not match the resolved app, platform and version; use the session key for the current resolved version", field_name="session_key")
     actual = client.fetch_all_localizations(resolved.app_info_id, resolved.version_id)
     localizations: dict[str, Any] = {}
     for locale in locale_ids:
@@ -128,7 +128,7 @@ def publish_metadata_snapshot(*, snapshot_id: str, session_key: str, confirm: bo
                 "conflicts": [{"reason": "Apple stores the selected app-info and version fields in separate resources"}]}
     client = context.get_asc_client()
     resolved = client.resolve_app(app_id, platform=platform)
-    if (session_key != make_session_key(bundle_id=app_id, platform=platform, version_id=resolved.version_id)
+    if (not matches_resolved_session(session_key, requested_id=app_id, resolved=resolved, platform=platform)
             or resolved.version_id != baseline["version_id"] or resolved.app_info_id != baseline["app_info_id"]):
         raise validation_error("snapshot does not match the current app and version", field_name="snapshot_id")
     actual = client.fetch_all_localizations(resolved.app_info_id, resolved.version_id)
@@ -449,15 +449,15 @@ def publish_with_audit(
         raise asc_state_error("session not found", code="NOT_FOUND")
     client = context.get_asc_client()
     resolved = client.resolve_app(app_id, platform=platform)
-    if session_key != make_session_key(bundle_id=app_id, platform=platform, version_id=resolved.version_id):
-        raise validation_error("session does not match the resolved app, platform and version", field_name="session_key")
+    if not matches_resolved_session(session_key, requested_id=app_id, resolved=resolved, platform=platform):
+        raise validation_error("session does not match the resolved app, platform and version; use the session key for the current resolved version", field_name="session_key")
 
     eligible: dict[str, list[str]] = {}
     limited = publish_scope.limited_fields
     for locale in locale_ids:
         record = session.get(locale)
         if record is None or not record.is_approved:
-            raise validation_error(f"locale '{locale}' has no approved record", field_name="locale_ids")
+            raise validation_error(f"locale '{locale}' has no approved record; approve it in the matching session before capturing or publishing a snapshot", field_name="locale_ids")
         if record.approved_fields is not None and (fields is None or not set(fields) <= set(record.approved_fields)):
             raise validation_error(f"fields exceed the approved patch for '{locale}'", field_name="fields")
         over_limit = record.generated_content.fields_over_limit

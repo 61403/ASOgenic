@@ -13,12 +13,19 @@ A future enhancement could persist to disk to survive restarts.
 from __future__ import annotations
 
 from collections.abc import Callable
+from collections import OrderedDict
+from copy import deepcopy
 from dataclasses import dataclass
 from datetime import UTC, datetime
+import secrets
+import threading
+import time
+from typing import Any
 
 from asogenic.models.keywords import CURRENT_POOL_VERSION, KeywordPool
 
 TIME_TO_LIVE_SECONDS = 14 * 24 * 60 * 60
+MAX_POOL_REFERENCES = 32
 
 
 def _utc_now() -> datetime:
@@ -36,6 +43,29 @@ class KeywordPoolCacheService:
     def __init__(self, *, date_provider: Callable[[], datetime] | None = None) -> None:
         self._date_provider = date_provider or _utc_now
         self._store: dict[_CacheKey, KeywordPool] = {}
+        self._references: OrderedDict[str, tuple[float, dict[str, Any]]] = OrderedDict()
+        self._reference_lock = threading.Lock()
+
+    def remember_signed_pool(self, pool: dict[str, Any]) -> dict[str, Any]:
+        """Return a compact reference to an immutable copy of a producer signed pool."""
+        reference = secrets.token_urlsafe(24)
+        with self._reference_lock:
+            self._references[reference] = (time.monotonic() + TIME_TO_LIVE_SECONDS, deepcopy(pool))
+            while len(self._references) > MAX_POOL_REFERENCES:
+                self._references.popitem(last=False)
+        return {**pool, "pool_ref": reference}
+
+    def load_signed_pool(self, reference: str) -> dict[str, Any] | None:
+        with self._reference_lock:
+            entry = self._references.get(reference)
+            if entry is None:
+                return None
+            expires, pool = entry
+            if expires <= time.monotonic():
+                del self._references[reference]
+                return None
+            self._references.move_to_end(reference)
+            return deepcopy(pool)
 
     def load(self, *, bundle_id: str, locale_id: str, request_fingerprint: str = "legacy") -> KeywordPool | None:
         """The cached pool, or None when absent, stale-versioned, or expired. An expired or
