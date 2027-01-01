@@ -111,7 +111,7 @@ def test_hosted_never_uses_process_ads_token(monkeypatch):
             return False
     context.configure_runtime(Hosted())
     attach_transport(monkeypatch, lambda request: pytest.fail("must not send a request"))
-    with pytest.raises(ASOgenicError, match="hosted tenants"):
+    with pytest.raises(ASOgenicError, match="not configured for this account"):
         popularity()
 
 
@@ -121,6 +121,9 @@ def test_auth_redirect_size_and_encoding_errors(monkeypatch):
         with pytest.raises(ASOgenicError, match=expected) as exc:
             popularity()
         assert "test.secret-token" not in str(exc.value)
+        if status == 401:
+            assert exc.value.detail["provider"] == "apple_ads"
+            assert "requested ad account" in str(exc.value)
     attach_transport(monkeypatch, lambda request: response(200, {}, headers={"content-encoding": "gzip"}))
     with pytest.raises(ASOgenicError, match="unsupported content encoding"):
         popularity()

@@ -17,7 +17,7 @@ from cryptography.hazmat.primitives import hashes, serialization
 from cryptography.hazmat.primitives.asymmetric import ec
 from cryptography.hazmat.primitives.asymmetric import utils as asym_utils
 
-from asogenic.errors import asc_auth_error
+from asogenic.errors import apple_ads_auth_error
 
 _TOKEN_URL = "https://appleid.apple.com/auth/oauth2/token"
 _TOKEN_ENV = "ASOGENIC_APPLE_ADS_ACCESS_TOKEN"
@@ -34,9 +34,9 @@ def _secret(client_id: str, team_id: str, key_id: str, pem: bytes, now: int) -> 
     try:
         key = serialization.load_pem_private_key(pem, password=None)
     except (ValueError, TypeError, UnsupportedAlgorithm):
-        raise asc_auth_error("could not parse the Apple Ads private key") from None
+        raise apple_ads_auth_error("could not parse the Apple Ads private key") from None
     if not isinstance(key, ec.EllipticCurvePrivateKey) or not isinstance(key.curve, ec.SECP256R1):
-        raise asc_auth_error("Apple Ads private key must use the P-256 curve")
+        raise apple_ads_auth_error("Apple Ads private key must use the P-256 curve")
     header = {"alg": "ES256", "kid": key_id}
     claims = {"iss": team_id, "sub": client_id, "aud": "https://appleid.apple.com",
               "iat": now, "exp": now + 3600}
@@ -54,27 +54,58 @@ def _exchange(client_id: str, client_secret: str) -> tuple[str, int]:
               client.stream("POST", _TOKEN_URL, data=data, headers={"Accept": "application/json",
                             "Accept-Encoding": "identity"}) as response):
             if response.status_code != 200:
-                raise asc_auth_error(f"Apple Ads token exchange failed ({response.status_code})")
+                credential_error = response.status_code in (400, 401, 403)
+                raise apple_ads_auth_error(
+                    f"Apple Ads token exchange failed ({response.status_code})",
+                    is_credential_error=credential_error,
+                    hint=("check Apple Ads client ID, team ID, key ID and private key"
+                          if credential_error else
+                          "Apple's token service did not accept the request; retry later"),
+                )
             if response.headers.get("content-encoding", "identity").lower() != "identity":
-                raise asc_auth_error("Apple Ads token endpoint returned an unsupported response")
+                raise apple_ads_auth_error(
+                    "Apple Ads token endpoint returned an unsupported response",
+                    is_credential_error=False,
+                    hint="retry the Apple Ads query; contact support if this response persists",
+                )
             content = bytearray()
             for chunk in response.iter_raw(chunk_size=8192):
                 content.extend(chunk)
                 if len(content) > 65536:
-                    raise asc_auth_error("Apple Ads token response exceeds the size limit")
+                    raise apple_ads_auth_error(
+                        "Apple Ads token response exceeds the size limit",
+                        is_credential_error=False,
+                        hint="retry the Apple Ads query; contact support if this response persists",
+                    )
     except httpx.HTTPError:
-        raise asc_auth_error("Apple Ads token exchange could not reach Apple") from None
+        raise apple_ads_auth_error(
+            "Apple Ads token exchange could not reach Apple",
+            is_credential_error=False,
+            hint="check connectivity to Apple's token service and retry",
+        ) from None
     try:
         payload: Any = json.loads(content)
     except (ValueError, UnicodeDecodeError):
-        raise asc_auth_error("Apple Ads token endpoint returned invalid JSON") from None
+        raise apple_ads_auth_error(
+            "Apple Ads token endpoint returned invalid JSON",
+            is_credential_error=False,
+            hint="retry the Apple Ads query; contact support if this response persists",
+        ) from None
     if not isinstance(payload, dict):
-        raise asc_auth_error("Apple Ads token endpoint returned a malformed response")
+        raise apple_ads_auth_error(
+            "Apple Ads token endpoint returned a malformed response",
+            is_credential_error=False,
+            hint="retry the Apple Ads query; contact support if this response persists",
+        )
     token, expires = payload.get("access_token"), payload.get("expires_in")
     if (not isinstance(token, str) or not token or len(token) > 8192 or not _VALID_TOKEN.fullmatch(token) or
         isinstance(expires, bool) or not isinstance(expires, int) or not 1 <= expires <= 86400 or
         str(payload.get("token_type", "")).lower() != "bearer"):
-        raise asc_auth_error("Apple Ads token endpoint returned a malformed response")
+        raise apple_ads_auth_error(
+            "Apple Ads token endpoint returned a malformed response",
+            is_credential_error=False,
+            hint="retry the Apple Ads query; contact support if this response persists",
+        )
     return token, expires
 
 
@@ -91,21 +122,26 @@ class LocalAdsTokenCache:
         explicit_token = os.environ.get(_TOKEN_ENV, "")
         if explicit_token:
             if len(explicit_token) > 8192 or not _VALID_TOKEN.fullmatch(explicit_token):
-                raise asc_auth_error("configured Apple Ads access token is invalid")
+                raise apple_ads_auth_error("configured Apple Ads access token is invalid")
             return explicit_token
         values = [os.environ.get(name, "") for name in _CONFIG_NAMES]
         if not all(values):
-            raise asc_auth_error("configure an Apple Ads access token or the separate client ID, team ID, key ID and private key path")
+            raise apple_ads_auth_error(
+                "Apple Ads credentials are not configured",
+                hint=("set ASOGENIC_APPLE_ADS_ACCESS_TOKEN, or configure "
+                      "ASOGENIC_APPLE_ADS_CLIENT_ID, ASOGENIC_APPLE_ADS_TEAM_ID, "
+                      "ASOGENIC_APPLE_ADS_KEY_ID and ASOGENIC_APPLE_ADS_PRIVATE_KEY_PATH"),
+            )
         client_id, team_id, key_id, key_path = values
         if any(len(value) > 1024 or "\n" in value or "\r" in value for value in values):
-            raise asc_auth_error("Apple Ads credential configuration is invalid")
+            raise apple_ads_auth_error("Apple Ads credential configuration is invalid")
         try:
             with Path(key_path).expanduser().open("rb") as key_file:
                 pem = key_file.read(65537)
         except (OSError, ValueError):
-            raise asc_auth_error("could not read the Apple Ads private key file") from None
+            raise apple_ads_auth_error("could not read the Apple Ads private key file") from None
         if not pem or len(pem) > 65536:
-            raise asc_auth_error("Apple Ads private key file is empty or too large")
+            raise apple_ads_auth_error("Apple Ads private key file is empty or too large")
         return self.get_for_credentials(client_id, team_id, key_id, pem)
 
     def get_for_credentials(self, client_id: str, team_id: str, key_id: str, pem: bytes) -> str:

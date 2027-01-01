@@ -27,9 +27,13 @@ class ASOgenicError(Exception):
     is_credential_error: bool = False
     is_cancellation: bool = False
     detail: dict[str, Any] = field(default_factory=dict)
+    hint_in_error_text: bool = field(default=False, repr=False, compare=False)
 
     def __str__(self) -> str:
-        return f"[{self.category.value}:{self.code}] {self.message}"
+        text = f"[{self.category.value}:{self.code}] {self.message}"
+        if self.hint_in_error_text and self.hint:
+            text += f" Hint: {self.hint}"
+        return text
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -41,6 +45,24 @@ class ASOgenicError(Exception):
             "is_cancellation": self.is_cancellation,
             "detail": self.detail,
         }
+
+
+def apple_ads_auth_error(
+    message: str,
+    *,
+    is_credential_error: bool = True,
+    hint: str = "check Apple Ads credential and token configuration",
+) -> ASOgenicError:
+    """Create a distinct Apple Ads auth error with caller-facing recovery guidance."""
+    return ASOgenicError(
+        category=ErrorCategory.ASC_AUTH,
+        code="ASC_AUTH_FAILED",
+        message=message,
+        hint=hint,
+        is_credential_error=is_credential_error,
+        detail={"provider": "apple_ads"},
+        hint_in_error_text=True,
+    )
 
 
 def asc_auth_error(message: str, *, is_credential_error: bool = True) -> ASOgenicError:

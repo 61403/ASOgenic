@@ -76,12 +76,23 @@ def _validate_research_locale(locale: str, field_name: str) -> None:
     if not is_valid_locale(locale):
         supported = [item.id for item in APP_STORE_LOCALES]
         aliases = ", ".join(f"{alias} -> {canonical}" for alias, canonical in LOCALE_ALIASES.items())
+        market_guidance = ""
+        if locale in {"en-IE", "en-NZ"}:
+            market = "Ireland" if locale == "en-IE" else "New Zealand"
+            market_guidance = (
+                f" '{locale}' is a market-style tag, not a supported App Store locale ID. "
+                "This tool derives the storefront from the locale: en-GB targets the UK and "
+                "en-AU targets Australia. Neither is an exact substitute for " + market + "; "
+                f"researching the {market} storefront requires a separate market input, which "
+                "this tool does not currently support."
+            )
         raise validation_error(
             f"unknown locale '{locale}'; supported locale IDs: {', '.join(supported)}. "
-            f"Accepted aliases: {aliases}.",
+            f"{market_guidance + ' ' if market_guidance else ''}Accepted aliases: {aliases}.",
             field_name=field_name,
             detail={"supported_locales": supported,
-                    "accepted_aliases": dict(LOCALE_ALIASES)},
+                    "accepted_aliases": dict(LOCALE_ALIASES),
+                    **({"market_guidance": market_guidance.strip()} if market_guidance else {})},
         )
 
 

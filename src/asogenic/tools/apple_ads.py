@@ -9,7 +9,7 @@ from typing import Any
 import httpx
 
 from asogenic import context
-from asogenic.errors import asc_auth_error, asc_state_error, validation_error
+from asogenic.errors import apple_ads_auth_error, asc_state_error, validation_error
 from asogenic.services.apple_ads_auth import local_ads_tokens
 
 _ADS_URL = "https://api.ads.apple.com"
@@ -38,7 +38,11 @@ def _token() -> str:
         return local_ads_tokens.get_token()
     provider = getattr(runtime, "get_ads_token", None)
     if not callable(provider) or tenant_id == context.LOCAL_TENANT_ID:
-        raise asc_auth_error("Apple Ads credentials are not configured for hosted tenants", is_credential_error=False)
+        raise apple_ads_auth_error(
+            "Apple Ads credentials are not configured for this account",
+            is_credential_error=False,
+            hint="connect Apple Ads credentials for this account, then retry the query",
+        )
     token: str = provider(tenant_id)
     return token
 
@@ -93,7 +97,10 @@ def _request(method: str, path: str, account: str, body: dict[str, Any] | None =
                 if response.status_code in (401, 403):
                     if response.status_code == 401:
                         _invalidate_token(token)
-                    raise asc_auth_error(f"Apple Ads rejected the access token or account permissions ({response.status_code})")
+                    raise apple_ads_auth_error(
+                        f"Apple Ads rejected the access token or account permissions ({response.status_code})",
+                        hint="check that the Apple Ads credential is valid and has access to the requested ad account",
+                    )
                 if response.status_code != 200:
                     raise asc_state_error("Apple Ads query failed", code=f"ADS_HTTP_{response.status_code}",
                                           detail={"status_code": response.status_code})
