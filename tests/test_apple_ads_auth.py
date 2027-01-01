@@ -102,3 +102,28 @@ def test_invalid_key_token_and_response_are_rejected(monkeypatch, tmp_path):
         lambda request: stream_response(200, {"access_token": "abc", "expires_in": True, "token_type": "Bearer"})), **kwargs))
     with pytest.raises(ASOgenicError, match="malformed"):
         auth.LocalAdsTokenCache().get_token()
+
+
+def test_missing_apple_ads_credentials_explain_configuration(monkeypatch):
+    monkeypatch.delenv("ASOGENIC_APPLE_ADS_ACCESS_TOKEN", raising=False)
+    for name in auth._CONFIG_NAMES:
+        monkeypatch.delenv(name, raising=False)
+    with pytest.raises(ASOgenicError) as exc:
+        auth.LocalAdsTokenCache().get_token()
+    error = exc.value
+    assert error.detail["provider"] == "apple_ads"
+    assert error.is_credential_error is True
+    assert "ASOGENIC_APPLE_ADS_ACCESS_TOKEN" in error.hint
+    assert "ASOGENIC_APPLE_ADS_PRIVATE_KEY_PATH" in str(error)
+
+
+def test_transient_token_service_error_is_not_a_credential_error(monkeypatch, tmp_path):
+    path = tmp_path / "key.pem"
+    make_key(path)
+    configure(monkeypatch, path)
+    monkeypatch.setattr(auth.httpx, "Client", lambda **kwargs: _HTTP_CLIENT(transport=httpx.MockTransport(
+        lambda request: stream_response(503, {"error": "unavailable"})), **kwargs))
+    with pytest.raises(ASOgenicError) as exc:
+        auth.LocalAdsTokenCache().get_token()
+    assert exc.value.is_credential_error is False
+    assert "retry later" in exc.value.hint

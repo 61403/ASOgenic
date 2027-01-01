@@ -133,3 +133,19 @@ def test_availability_updates_confirmed_preorder_and_reads_back(monkeypatch):
     monkeypatch.setattr(release_setup.context, "get_asc_client", lambda: client)
     result = release_setup.set_app_availability(app_id="com.example.app", available=True, territory_ids=["USA"])
     assert result["verified"] and client.row["attributes"]["available"]
+
+
+def test_research_locale_error_explains_market_vs_locale():
+    import pytest
+
+    from asogenic.errors import ASOgenicError
+    from asogenic.tools.aso import _validate_research_locale
+
+    with pytest.raises(ASOgenicError) as exc:
+        _validate_research_locale("en-IE", "locale")
+    assert "market-style tag" in exc.value.message
+    assert "Ireland" in exc.value.message
+    assert exc.value.detail["market_guidance"].startswith("'en-IE'")
+    with pytest.raises(ASOgenicError) as exc:
+        _validate_research_locale("en-NZ", "locale")
+    assert "New Zealand" in exc.value.message
